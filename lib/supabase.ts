@@ -1,9 +1,13 @@
 import { createClient } from "@supabase/supabase-js";
 import WebSocket from "ws";
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "https://yhxtwpcxfimeljpcuwvd.supabase.co";
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
+
+if (!supabaseUrl) {
+  console.warn("NEXT_PUBLIC_SUPABASE_URL is not configured.");
+}
 
 const clientOptions = {
   auth: {

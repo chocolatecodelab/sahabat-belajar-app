@@ -314,6 +314,30 @@ export async function readNotificationLogs(params?: {
 }): Promise<NotificationLogItem[]> {
   await ensureDataDir();
   let logs: NotificationLogItem[] = [];
+  const limit = params?.limit || 50;
+
+  // 1. Try reading from Supabase if NotificationLog table exists
+  try {
+    let query = supabaseAdmin
+      .from("NotificationLog")
+      .select("*")
+      .order("sentAt", { ascending: false })
+      .limit(limit);
+
+    if (params?.channel && params.channel !== "ALL") {
+      query = query.eq("channel", params.channel);
+    }
+    if (params?.status && params.status !== "ALL") {
+      query = query.eq("status", params.status);
+    }
+
+    const { data, error } = await query;
+    if (!error && Array.isArray(data) && data.length > 0) {
+      return data as NotificationLogItem[];
+    }
+  } catch {}
+
+  // 2. Fallback to local JSON file
   try {
     const raw = await fs.readFile(LOGS_FILE, "utf-8");
     logs = JSON.parse(raw);
@@ -328,7 +352,6 @@ export async function readNotificationLogs(params?: {
     logs = logs.filter((l) => l.status === params.status);
   }
 
-  const limit = params?.limit || 50;
   return logs.slice(0, limit);
 }
 
