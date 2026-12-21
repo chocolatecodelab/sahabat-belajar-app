@@ -235,7 +235,10 @@ export default function TutorPortalClient({
 
             <button
               type="button"
-              onClick={() => signOut({ callbackUrl: "/login" })}
+              onClick={async () => {
+                await signOut({ redirect: false });
+                window.location.href = "/login";
+              }}
               className="inline-flex items-center gap-1.5 text-xs text-[#5B6882] hover:text-[#B4381F] px-3 py-1.5 rounded-xl border border-[#D5DDEB] hover:border-[#B4381F]/30 hover:bg-[#FBE9E5] transition-colors cursor-pointer"
               aria-label="Keluar dari akun"
             >

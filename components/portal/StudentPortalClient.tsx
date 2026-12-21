@@ -175,7 +175,10 @@ export default function StudentPortalClient({
               Hubungi Admin via WhatsApp
             </a>
             <button
-              onClick={() => signOut({ callbackUrl: "/login" })}
+              onClick={async () => {
+                await signOut({ redirect: false });
+                window.location.href = "/login";
+              }}
               className="px-4 py-2 text-sm text-[#5B6882] hover:text-[#1B2A41]"
             >
               Keluar
@@ -459,7 +462,10 @@ export default function StudentPortalClient({
               #BersamaSahabat
             </div>
             <button
-              onClick={() => signOut({ callbackUrl: "/login" })}
+              onClick={async () => {
+                await signOut({ redirect: false });
+                window.location.href = "/login";
+              }}
               className="inline-flex items-center gap-1.5 text-xs text-[#5B6882] hover:text-[#B4381F] px-3 py-1.5 rounded-lg border border-[#D5DDEB] hover:border-red-200 hover:bg-red-50 transition-colors"
             >
               <LogOut size={14} />

@@ -338,7 +338,10 @@ export default function Sidebar({
       <div className="border-t border-white/10 p-3">
         <button
           suppressHydrationWarning
-          onClick={() => signOut({ callbackUrl: "/login" })}
+          onClick={async () => {
+            await signOut({ redirect: false });
+            window.location.href = "/login";
+          }}
           className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-white/70 hover:bg-red-500/20 hover:text-red-200 transition-colors text-sm font-medium"
           title={collapsed && !mobileOpen ? "Logout" : undefined}
         >
