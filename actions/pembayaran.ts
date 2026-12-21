@@ -4,7 +4,7 @@ import { supabaseAdmin } from "@/lib/supabase";
 import { ActionResponse } from "@/types";
 import { revalidatePath } from "next/cache";
 import { PaymentStatus, StudentPackageStatus } from "@prisma/client";
-import { requireStaffOrAdmin } from "@/lib/auth";
+import { requireAdminOnly, requireStaffOrAdmin } from "@/lib/auth";
 import { notifyPackagePaymentVerified } from "@/lib/notifications";
 import { logActivity } from "@/lib/audit";
 import fs from "fs/promises";
@@ -18,22 +18,41 @@ export async function assignPackageToStudent(input: {
 }): Promise<ActionResponse<{ studentPackageId: string }>> {
   try {
     await requireStaffOrAdmin();
+    if (!input.studentId?.trim()) {
+      return { success: false, message: "ID siswa wajib diisi." };
+    }
+    if (!input.packageId?.trim()) {
+      return { success: false, message: "ID paket belajar wajib diisi." };
+    }
     const { data: pkg, error: pkgErr } = await supabaseAdmin
       .from("Package")
       .select("*")
-      .eq("id", input.packageId)
+      .eq("id", input.packageId.trim())
       .single();
 
     if (pkgErr || !pkg) {
       return { success: false, message: "Paket belajar tidak ditemukan." };
     }
 
-    const quotaTotal = pkg.quotaSessions || (pkg.durationMonths ? pkg.durationMonths * 8 : 10);
+    const quotaTotal = pkg.quotaSessions ?? (pkg.durationMonths ? pkg.durationMonths * 8 : 10);
+    if (pkg.type === "QUOTA" && (!Number.isFinite(quotaTotal) || quotaTotal <= 0)) {
+      return { success: false, message: "Kuota sesi paket harus lebih besar dari 0." };
+    }
+
     const startDate = input.startDate ? new Date(input.startDate) : new Date();
+    if (Number.isNaN(startDate.getTime())) {
+      return { success: false, message: "Tanggal mulai paket tidak valid." };
+    }
 
     let endDate = input.endDate ? new Date(input.endDate) : null;
+    if (endDate && Number.isNaN(endDate.getTime())) {
+      return { success: false, message: "Tanggal berakhir paket tidak valid." };
+    }
     if (!endDate && pkg.durationMonths) {
       endDate = new Date(startDate.getTime() + pkg.durationMonths * 30 * 24 * 60 * 60 * 1000);
+    }
+    if (endDate && endDate.getTime() <= startDate.getTime()) {
+      return { success: false, message: "Tanggal berakhir paket harus setelah tanggal mulai." };
     }
 
     const now = new Date().toISOString();
@@ -42,8 +61,8 @@ export async function assignPackageToStudent(input: {
       .from("StudentPackage")
       .insert({
         id: studentPackageId,
-        studentId: input.studentId,
-        packageId: input.packageId,
+        studentId: input.studentId.trim(),
+        packageId: input.packageId.trim(),
         quotaTotal,
         quotaUsed: 0,
         startDate: startDate.toISOString(),
@@ -58,6 +77,8 @@ export async function assignPackageToStudent(input: {
 
     revalidatePath("/dashboard/paket");
     revalidatePath("/dashboard/siswa");
+    revalidatePath("/dashboard");
+    revalidatePath("/portal");
 
     return {
       success: true,
@@ -81,24 +102,38 @@ export async function recordManualPayment(input: {
 }): Promise<ActionResponse<{ paymentId: string }>> {
   try {
     await requireStaffOrAdmin();
-    if (!input.amount || input.amount <= 0) {
-      return { success: false, message: "Nominal pembayaran harus lebih besar dari 0." };
+    if (!input.studentPackageId?.trim()) {
+      return { success: false, message: "Paket siswa wajib dipilih." };
+    }
+    if (typeof input.amount !== "number" || !Number.isFinite(input.amount) || input.amount <= 0) {
+      return { success: false, message: "Nominal pembayaran harus berupa angka valid lebih besar dari 0." };
+    }
+    const paymentStatus = input.status ?? PaymentStatus.LUNAS;
+    if (!Object.values(PaymentStatus).includes(paymentStatus)) {
+      return { success: false, message: "Status pembayaran tidak valid." };
     }
 
     const now = new Date().toISOString();
-    const paidAt = input.paidAt ? new Date(input.paidAt).toISOString() : now;
+    let paidAt = now;
+    if (input.paidAt !== undefined) {
+      const parsedPaidAt = new Date(input.paidAt);
+      if (Number.isNaN(parsedPaidAt.getTime())) {
+        return { success: false, message: "Tanggal pembayaran tidak valid." };
+      }
+      paidAt = parsedPaidAt.toISOString();
+    }
     const paymentId = 'pay_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
 
     const { data: payment, error } = await supabaseAdmin
       .from("Payment")
       .insert({
         id: paymentId,
-        studentPackageId: input.studentPackageId,
+        studentPackageId: input.studentPackageId.trim(),
         amount: input.amount,
         paidAt,
         method: input.method || "TRANSFER_BANK",
         proofFile: input.proofFile || null,
-        status: input.status || "LUNAS",
+        status: paymentStatus,
         notes: input.notes || null,
         updatedAt: now,
       })
@@ -135,6 +170,8 @@ export async function recordManualPayment(input: {
     revalidatePath("/dashboard/pembayaran");
     revalidatePath("/dashboard/paket");
     revalidatePath("/dashboard/pengaturan/notifikasi");
+    revalidatePath("/dashboard");
+    revalidatePath("/portal");
 
     return {
       success: true,
@@ -157,6 +194,9 @@ export async function updatePaymentStatus(
     if (!paymentId) {
       return { success: false, message: "ID pembayaran tidak valid." };
     }
+    if (!Object.values(PaymentStatus).includes(status)) {
+      return { success: false, message: "Status pembayaran tidak valid." };
+    }
 
     const { data: existingPayment, error: fetchErr } = await supabaseAdmin
       .from("Payment")
@@ -174,6 +214,17 @@ export async function updatePaymentStatus(
 
     if (fetchErr || !existingPayment) {
       return { success: false, message: "Data pembayaran tidak ditemukan." };
+    }
+
+    if (existingPayment.status === "LUNAS" && status !== "LUNAS") {
+      const role = ((session?.user as any)?.role || "").toLowerCase();
+      const isAdmin = role.includes("admin") || role.includes("super");
+      if (!isAdmin) {
+        return {
+          success: false,
+          message: "Hanya Administrator yang dapat mengubah kembali status pembayaran yang sudah LUNAS.",
+        };
+      }
     }
 
     let finalNotes = notes !== undefined ? notes : existingPayment.notes || null;
@@ -205,7 +256,7 @@ export async function updatePaymentStatus(
       ? spDetail.package[0]
       : spDetail?.package;
 
-    if (status === "LUNAS") {
+    if (status === "LUNAS" && existingPayment.status !== "LUNAS") {
       try {
         await notifyPackagePaymentVerified({
           paymentId,
@@ -436,7 +487,7 @@ export async function getPaymentAccounts(activeOnly?: boolean): Promise<PaymentA
 
 export async function upsertPaymentAccount(data: FormData | any): Promise<ActionResponse> {
   try {
-    await requireStaffOrAdmin();
+    await requireAdminOnly();
 
     let payload: Partial<PaymentAccountItem> = {};
     if (data instanceof FormData) {
@@ -538,7 +589,7 @@ export async function upsertPaymentAccount(data: FormData | any): Promise<Action
 
 export async function deletePaymentAccount(id: string): Promise<ActionResponse> {
   try {
-    await requireStaffOrAdmin();
+    await requireAdminOnly();
 
     const currentAccounts = await readAccountsFromFile();
     const updatedAccounts = currentAccounts.filter((a) => a.id !== id);

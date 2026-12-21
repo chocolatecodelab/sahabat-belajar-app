@@ -5,7 +5,7 @@ import { notFound, redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
 
 export const metadata = {
-  title: "Hasil & Pembahasan Evaluasi | Sahabat Belajar",
+  title: "Hasil & Pembahasan Evaluasi",
 };
 
 export default async function ExamResultPage({
@@ -22,26 +22,30 @@ export default async function ExamResultPage({
   }
 
   const [{ id }, resolvedSearchParams] = await Promise.all([params, searchParams]);
-  const sessionId = resolvedSearchParams.sessionId || "sess_demo";
+  const sessionId = resolvedSearchParams.sessionId;
   const requestedStudentId = resolvedSearchParams.studentId;
 
-  const [exam, sessionData, portalRes] = await Promise.all([
-    getExamById(id),
-    getExamSessionResult(sessionId),
-    requestedStudentId ? getStudentPortalData(requestedStudentId) : Promise.resolve(null),
+  const [sessionData, portalRes] = await Promise.all([
+    sessionId ? getExamSessionResult(sessionId) : Promise.resolve(null),
+    getStudentPortalData(requestedStudentId),
   ]);
+
+  if (!sessionData || sessionData.examId !== id) {
+    notFound();
+  }
+
+  const exam = await getExamById(id, { includeAnswers: true });
 
   if (!exam) {
     notFound();
   }
 
   const resolvedStudentId =
-    requestedStudentId ||
-    sessionData?.studentId ||
     portalRes?.data?.student?.id ||
-    undefined;
+    sessionData.studentId ||
+    session.user.id;
   const resolvedStudentName =
-    sessionData?.studentName ||
+    sessionData.studentName ||
     portalRes?.data?.student?.name ||
     session.user.name ||
     undefined;
@@ -49,7 +53,7 @@ export default async function ExamResultPage({
   return (
     <ExamResultClient
       exam={exam}
-      sessionId={sessionId}
+      sessionId={sessionData.id}
       initialSession={sessionData}
       studentId={resolvedStudentId}
       studentName={resolvedStudentName}

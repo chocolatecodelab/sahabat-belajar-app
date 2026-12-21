@@ -6,7 +6,7 @@ import { getRoles, getAllPermissions } from "@/actions/pengguna";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Role & Hak Akses | Sahabat Belajar",
+  title: "Role & Hak Akses",
   description: "Pengaturan peran pengguna dan matriks hak akses sistem Sahabat Belajar",
 };
 

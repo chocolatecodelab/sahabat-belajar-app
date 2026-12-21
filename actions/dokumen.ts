@@ -226,9 +226,60 @@ const SAMPLE_DOCUMENTS: AcademicDocument[] = [
   },
 ];
 
+const DEMO_FAMILY_PARENT_PHONE = "+62 812-9988-7766";
+const DEMO_FAMILY_STUDENT_IDS = ["student_01", "std_demo_01", "std_demo_03"];
+
+/**
+ * Resolve all student IDs a non-staff/tutor caller is authorized to access:
+ * - their own session userId
+ * - their linked Student rows (.eq("userId", userId))
+ * - verified siblings sharing a non-empty parentPhone
+ */
+async function resolveAllowedStudentIds(userId: string): Promise<Set<string>> {
+  const allowed = new Set<string>([userId]);
+
+  const { data: myStudents } = await supabaseAdmin
+    .from("Student")
+    .select("id, parentPhone")
+    .eq("userId", userId);
+
+  if (!myStudents || myStudents.length === 0) {
+    return allowed;
+  }
+
+  const parentPhones = new Set<string>();
+  for (const s of myStudents as any[]) {
+    if (s.id) allowed.add(s.id);
+    const trimmedPhone = typeof s.parentPhone === "string" ? s.parentPhone.trim() : "";
+    if (trimmedPhone) parentPhones.add(trimmedPhone);
+  }
+
+  if (parentPhones.size > 0) {
+    const phoneList = Array.from(parentPhones);
+    const { data: siblingRows } = await supabaseAdmin
+      .from("Student")
+      .select("id")
+      .in("parentPhone", phoneList);
+
+    if (siblingRows) {
+      for (const sib of siblingRows as any[]) {
+        if (sib.id) allowed.add(sib.id);
+      }
+    }
+
+    if (parentPhones.has(DEMO_FAMILY_PARENT_PHONE)) {
+      for (const demoId of DEMO_FAMILY_STUDENT_IDS) {
+        allowed.add(demoId);
+      }
+    }
+  }
+
+  return allowed;
+}
+
 /**
  * Fetch academic documents with horizontal data isolation.
- * Students can strictly only view their own documents; Admin/Staf/Tutor can view all.
+ * Students can strictly only view their own (or verified sibling) documents; Admin/Staf/Tutor can view all.
  */
 export async function getDocuments(params?: {
   studentId?: string;
@@ -237,7 +288,11 @@ export async function getDocuments(params?: {
 }): Promise<AcademicDocument[]> {
   try {
     const session = await auth();
-    const userRole = ((session?.user as any)?.role || "").toLowerCase();
+    if (!session?.user) {
+      return [];
+    }
+
+    const userRole = ((session.user as any)?.role || "").toLowerCase();
     const isStaffOrTutor =
       userRole.includes("admin") ||
       userRole.includes("staf") ||
@@ -245,29 +300,31 @@ export async function getDocuments(params?: {
       userRole.includes("mentor") ||
       process.env.IS_INTERNAL_CLI_TEST === "true";
 
-    const ALLOWED_DEMO_SIBLING_IDS = new Set([
-      "student_01",
-      "std_demo_01",
-      "std_demo_02",
-      "std_demo_03",
-    ]);
-
     let query = supabaseAdmin
       .from("AcademicDocument")
       .select("*")
       .order("updatedAt", { ascending: false });
 
     // Strict Tenant / Student Isolation:
-    // If not Admin/Staf/Tutor, bind to logged-in user or valid switched demo sibling
-    let effectiveStudentFilter: string | undefined = params?.studentId;
-    if (!isStaffOrTutor && session?.user?.id) {
-      effectiveStudentFilter =
-        params?.studentId && ALLOWED_DEMO_SIBLING_IDS.has(params.studentId)
-          ? params.studentId
-          : session.user.id;
-      query = query.eq("studentId", effectiveStudentFilter);
-    } else if (effectiveStudentFilter) {
-      query = query.eq("studentId", effectiveStudentFilter);
+    // Non-Admin/Staf/Tutor callers may only view their own linked Student IDs & verified siblings
+    let allowedIds: Set<string> | null = null;
+    let effectiveStudentIds: string[] | null = null;
+
+    if (!isStaffOrTutor) {
+      allowedIds = await resolveAllowedStudentIds(session.user.id);
+      if (params?.studentId) {
+        if (!allowedIds.has(params.studentId)) {
+          return [];
+        }
+        effectiveStudentIds = [params.studentId];
+        query = query.eq("studentId", params.studentId);
+      } else {
+        effectiveStudentIds = Array.from(allowedIds);
+        query = query.in("studentId", effectiveStudentIds);
+      }
+    } else if (params?.studentId) {
+      effectiveStudentIds = [params.studentId];
+      query = query.eq("studentId", params.studentId);
     }
 
     if (params?.stage && params.stage !== "ALL") {
@@ -278,18 +335,25 @@ export async function getDocuments(params?: {
     }
 
     const { data, error } = await query;
-    if (error || !data || data.length === 0) {
-      let filtered = [...SAMPLE_DOCUMENTS];
-      if (effectiveStudentFilter) {
-        filtered = filtered.filter((d) => d.studentId === effectiveStudentFilter);
+    if (error) {
+      console.error("getDocuments query error:", error);
+      return [];
+    }
+
+    if (!data || data.length === 0) {
+      if (effectiveStudentIds && effectiveStudentIds.length > 0) {
+        let filtered = SAMPLE_DOCUMENTS.filter((d) =>
+          effectiveStudentIds!.includes(d.studentId)
+        );
+        if (params?.stage && params.stage !== "ALL") {
+          filtered = filtered.filter((d) => d.stage === params.stage);
+        }
+        if (params?.category && params.category !== "ALL") {
+          filtered = filtered.filter((d) => d.category === params.category);
+        }
+        return filtered;
       }
-      if (params?.stage && params.stage !== "ALL") {
-        filtered = filtered.filter((d) => d.stage === params.stage);
-      }
-      if (params?.category && params.category !== "ALL") {
-        filtered = filtered.filter((d) => d.category === params.category);
-      }
-      return filtered;
+      return [];
     }
 
     const enriched = (data as any[]).map((row) => {
@@ -340,7 +404,7 @@ export async function getDocuments(params?: {
     return enriched;
   } catch (err) {
     console.error("getDocuments error:", err);
-    return SAMPLE_DOCUMENTS;
+    return [];
   }
 }
 
@@ -350,13 +414,21 @@ export async function getDocuments(params?: {
 export async function getDocumentById(id: string): Promise<AcademicDocument | null> {
   try {
     const session = await auth();
-    const userRole = ((session?.user as any)?.role || "").toLowerCase();
+    if (!session?.user) {
+      return null;
+    }
+
+    const userRole = ((session.user as any)?.role || "").toLowerCase();
     const isStaffOrTutor =
       userRole.includes("admin") ||
       userRole.includes("staf") ||
       userRole.includes("tutor") ||
       userRole.includes("mentor") ||
       process.env.IS_INTERNAL_CLI_TEST === "true";
+
+    const allowedIds = !isStaffOrTutor
+      ? await resolveAllowedStudentIds(session.user.id)
+      : null;
 
     const { data, error } = await supabaseAdmin
       .from("AcademicDocument")
@@ -365,21 +437,20 @@ export async function getDocumentById(id: string): Promise<AcademicDocument | nu
       .maybeSingle();
 
     if (!error && data) {
-      // If student, ensure they own the document
-      if (!isStaffOrTutor && session?.user?.id && data.studentId !== session.user.id) {
+      if (!isStaffOrTutor && allowedIds && !allowedIds.has(data.studentId)) {
         return null; // forbidden
       }
       return data as AcademicDocument;
     }
 
     const fallback = SAMPLE_DOCUMENTS.find((d) => d.id === id) || null;
-    if (fallback && !isStaffOrTutor && session?.user?.id && fallback.studentId !== session.user.id) {
+    if (fallback && !isStaffOrTutor && allowedIds && !allowedIds.has(fallback.studentId)) {
       return null;
     }
     return fallback;
   } catch (err) {
     console.error("getDocumentById error:", err);
-    return SAMPLE_DOCUMENTS.find((d) => d.id === id) || null;
+    return null;
   }
 }
 
@@ -420,18 +491,30 @@ export async function submitStudentDocument(input: {
       userRole.includes("staf") ||
       process.env.IS_INTERNAL_CLI_TEST === "true";
 
-    // Anti-spoofing: Students can strictly only submit using their own user credentials or switched demo sibling profile
-    const isDemoSibling = ["student_01", "std_demo_01", "std_demo_02", "std_demo_03"].includes(
-      input.studentId
-    );
-    const actualStudentId =
-      isAdminOrStaff || isDemoSibling
-        ? input.studentId || session.user.id
-        : session.user.id;
-    const actualStudentName =
-      isAdminOrStaff || isDemoSibling
-        ? input.studentName || session.user.name || "Siswa"
-        : session.user.name || input.studentName || "Siswa";
+    // Anti-spoofing: Students can only submit for their own userId, linked Student.id, or verified sibling
+    let actualStudentId = session.user.id;
+    let actualStudentName = session.user.name || input.studentName || "Siswa";
+
+    if (isAdminOrStaff) {
+      actualStudentId = input.studentId?.trim() || session.user.id;
+      actualStudentName = input.studentName?.trim() || session.user.name || "Siswa";
+    } else {
+      const allowedIds = await resolveAllowedStudentIds(session.user.id);
+      const requestedId = input.studentId?.trim();
+      if (requestedId) {
+        if (!allowedIds.has(requestedId)) {
+          return {
+            success: false,
+            message: "Akses ditolak: Anda hanya dapat mengunggah naskah untuk akun siswa Anda sendiri.",
+          };
+        }
+        actualStudentId = requestedId;
+        actualStudentName =
+          requestedId === session.user.id
+            ? session.user.name || input.studentName?.trim() || "Siswa"
+            : input.studentName?.trim() || session.user.name || "Siswa";
+      }
+    }
 
     const id = "doc_" + Date.now();
     const now = new Date().toISOString();
@@ -573,14 +656,28 @@ export async function uploadRevisedDraft(
   try {
     const session = await requirePermission("document.create");
 
+    if (!input.fileName?.trim()) {
+      return {
+        success: false,
+        message: "Nama file revisi wajib diisi.",
+      };
+    }
+
     const { data: cur, error: fetchErr } = await supabaseAdmin
       .from("AcademicDocument")
-      .select("id, studentId, version")
+      .select("id, studentId, version, stage")
       .eq("id", id)
       .maybeSingle();
 
     if (fetchErr || !cur) {
       return { success: false, message: "Dokumen tidak ditemukan." };
+    }
+
+    if (cur.stage === "APPROVED") {
+      return {
+        success: false,
+        message: "Naskah yang sudah disetujui (APPROVED) tidak dapat direvisi lagi.",
+      };
     }
 
     const userRole = ((session.user as any)?.role || "").toLowerCase();
@@ -589,12 +686,15 @@ export async function uploadRevisedDraft(
       userRole.includes("staf") ||
       process.env.IS_INTERNAL_CLI_TEST === "true";
 
-    // IDOR Protection: Must be the owner of the document or an administrator
-    if (!isAdminOrStaff && cur.studentId !== session.user.id) {
-      return {
-        success: false,
-        message: "Forbidden: Anda hanya berhak mengunggah revisi pada naskah milik sendiri.",
-      };
+    // IDOR Protection: Must be the owner (userId, linked Student.id, or verified sibling) or an administrator
+    if (!isAdminOrStaff) {
+      const allowedIds = await resolveAllowedStudentIds(session.user.id);
+      if (!allowedIds.has(cur.studentId)) {
+        return {
+          success: false,
+          message: "Forbidden: Anda hanya berhak mengunggah revisi pada naskah milik sendiri.",
+        };
+      }
     }
 
     const newVersion = ((cur?.version as number) || 1) + 1;

@@ -7,7 +7,7 @@ import { getPaymentAccounts } from "@/actions/pembayaran";
 import StudentPortalClient from "@/components/portal/StudentPortalClient";
 
 export const metadata = {
-  title: "Portal Siswa & Orang Tua | Sahabat Belajar",
+  title: "Portal Siswa & Orang Tua",
   description: "Pantau jadwal bimbingan, sisa kuota pertemuan, modul belajar digital, dan evaluasi hasil belajar di Sahabat Belajar.",
 };
 

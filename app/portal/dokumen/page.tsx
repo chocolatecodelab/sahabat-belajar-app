@@ -5,7 +5,7 @@ import { getStudentPortalData } from "@/actions/portal";
 import StudentDocumentClient from "@/components/portal/StudentDocumentClient";
 
 export const metadata = {
-  title: "Review Draf Esai & Naskah Akademik | Sahabat Belajar",
+  title: "Review Draf Esai & Naskah Akademik",
   description: "Layanan review dan bimbingan esai beasiswa LPDP, AAS, dan draf skripsi/tesis.",
 };
 

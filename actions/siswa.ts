@@ -52,8 +52,10 @@ export async function getStudents(params?: {
       query = query.eq("level", params.level);
     }
     if (params?.search) {
-      const s = params.search.trim();
-      query = query.or(`name.ilike.%${s}%,school.ilike.%${s}%,parentName.ilike.%${s}%,parentPhone.ilike.%${s}%`);
+      const s = params.search.trim().replace(/[,()"\\%*]/g, "");
+      if (s) {
+        query = query.or(`name.ilike.%${s}%,school.ilike.%${s}%,parentName.ilike.%${s}%,parentPhone.ilike.%${s}%`);
+      }
     }
 
     const { data: students, count, error } = await query;
@@ -79,10 +81,18 @@ export async function getStudents(params?: {
 export async function createStudent(input: StudentInput): Promise<ActionResponse<{ id: string }>> {
   try {
     await requireStaffOrAdmin();
-    if (!input.name || !input.level) {
+    const trimmedName = input.name?.trim() || "";
+    const trimmedLevel = input.level?.trim() || "";
+    if (!trimmedName || !trimmedLevel) {
       return {
         success: false,
         message: "Nama siswa dan jenjang pendidikan wajib diisi.",
+      };
+    }
+    if (input.status !== undefined && !Object.values(StudentStatus).includes(input.status)) {
+      return {
+        success: false,
+        message: "Status siswa tidak valid.",
       };
     }
 
@@ -91,8 +101,8 @@ export async function createStudent(input: StudentInput): Promise<ActionResponse
       .from("Student")
       .insert({
         id: studentId,
-        name: input.name.trim(),
-        level: input.level,
+        name: trimmedName,
+        level: trimmedLevel,
         school: input.school?.trim() || null,
         parentName: input.parentName?.trim() || null,
         parentPhone: input.parentPhone?.trim() || null,
@@ -190,10 +200,12 @@ export async function convertLeadToStudent(leadId: string): Promise<ActionRespon
 
     if (studentError) throw studentError;
 
-    await supabaseAdmin
+    const { error: leadUpdateError } = await supabaseAdmin
       .from("Lead")
       .update({ status: "DAFTAR", updatedAt: new Date().toISOString() })
       .eq("id", leadId);
+
+    if (leadUpdateError) throw leadUpdateError;
 
     revalidatePath("/dashboard/siswa");
     revalidatePath("/dashboard/lead");
@@ -218,6 +230,12 @@ export async function updateStudent(
 ): Promise<ActionResponse> {
   try {
     await requireStaffOrAdmin();
+    if (input.status !== undefined && !Object.values(StudentStatus).includes(input.status)) {
+      return {
+        success: false,
+        message: "Status siswa tidak valid.",
+      };
+    }
     const updateData: any = { updatedAt: new Date().toISOString() };
     if (input.name) updateData.name = input.name.trim();
     if (input.level) updateData.level = input.level;
@@ -264,6 +282,12 @@ export async function toggleStudentStatus(
 ): Promise<ActionResponse> {
   try {
     await requireStaffOrAdmin();
+    if (!Object.values(StudentStatus).includes(status)) {
+      return {
+        success: false,
+        message: "Status siswa tidak valid.",
+      };
+    }
     const { error } = await supabaseAdmin
       .from("Student")
       .update({ status, updatedAt: new Date().toISOString() })
@@ -313,13 +337,20 @@ export async function deleteStudent(id: string): Promise<ActionResponse> {
 
     if ((pkgCount && pkgCount > 0) || (sessionCount && sessionCount > 0)) {
       // Soft Deactivate: lindungi data historis transaksi dan absensi belajar
-      await supabaseAdmin
+      const { error: softErr } = await supabaseAdmin
         .from("Student")
         .update({
           status: "NONAKTIF",
           updatedAt: new Date().toISOString(),
         })
         .eq("id", id);
+
+      if (softErr) {
+        return {
+          success: false,
+          message: softErr.message || "Gagal menonaktifkan data siswa.",
+        };
+      }
 
       await logActivity({
         actorName: "Admin/Staf Akademik",
@@ -377,9 +408,21 @@ export async function importStudentsFromCsv(
 ): Promise<ActionResponse<{ importedCount: number }>> {
   try {
     await requireStaffOrAdmin();
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return {
+        success: false,
+        message: "Tidak ada baris data siswa untuk diimpor.",
+      };
+    }
+    if (rows.length > 500) {
+      return {
+        success: false,
+        message: "Maksimal 500 baris data siswa dalam sekali impor CSV.",
+      };
+    }
     const now = new Date().toISOString();
     const validRows = rows
-      .filter((row) => row.name && row.level)
+      .filter((row) => Boolean(row.name?.trim()) && Boolean(row.level?.trim()))
       .map((row, idx) => ({
         id: `student_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 7)}`,
         name: row.name.trim(),

@@ -2,7 +2,7 @@ import { getLearningMaterials } from "@/actions/materi";
 import MaterialManagerClient from "@/components/admin/MaterialManagerClient";
 
 export const metadata = {
-  title: "Bank Modul & Materi Belajar Digital | Sahabat Belajar",
+  title: "Bank Modul & Materi Belajar Digital",
 };
 
 export default async function LearningMaterialsAdminPage() {

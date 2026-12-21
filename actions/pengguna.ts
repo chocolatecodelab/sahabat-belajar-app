@@ -2,21 +2,39 @@
 
 import { revalidatePath } from "next/cache";
 import { supabaseAdmin } from "@/lib/supabase";
-import { requirePermission } from "@/lib/auth";
+import { requireAdminOnly, requirePermission } from "@/lib/auth";
 import { hash } from "bcryptjs";
 import { z } from "zod";
 import type { ActionResponse } from "@/types";
 
+function isCallerSuperAdmin(session: any): boolean {
+  const roleId = String(session?.user?.roleId || "").trim().toLowerCase();
+  const roleName = String(session?.user?.role || "").trim().toLowerCase();
+  return roleId === "role_superadmin" || roleName === "super admin";
+}
+
+function isSuperAdminRole(roleId?: string | null, roleName?: string | null): boolean {
+  const id = String(roleId || "").trim().toLowerCase();
+  const name = String(roleName || "").trim().toLowerCase();
+  return id === "role_superadmin" || name === "super admin";
+}
+
+function isAdminOrSuperAdminRole(roleId?: string | null, roleName?: string | null): boolean {
+  const id = String(roleId || "").trim().toLowerCase();
+  const name = String(roleName || "").trim().toLowerCase();
+  return id === "role_superadmin" || id === "role_admin" || name === "super admin" || name === "admin";
+}
+
 const createUserSchema = z.object({
   name: z.string().min(1, "Nama wajib diisi").max(255),
-  email: z.string().email("Email tidak valid"),
-  password: z.string().min(6, "Password minimal 6 karakter"),
+  email: z.string().trim().email("Email tidak valid"),
+  password: z.string().min(6, "Password minimal 6 karakter").max(72, "Password maksimal 72 karakter"),
   roleId: z.string().min(1, "Role wajib dipilih"),
 });
 
 const updateUserSchema = z.object({
   name: z.string().min(1, "Nama wajib diisi").max(255),
-  email: z.string().email("Email tidak valid"),
+  email: z.string().trim().email("Email tidak valid"),
   password: z.string().optional(),
   roleId: z.string().min(1, "Role wajib dipilih"),
   avatar: z.string().optional().nullable(),
@@ -43,7 +61,10 @@ export async function getUsers(
     `, { count: "exact" });
 
   if (search) {
-    query = query.or(`name.ilike.%${search}%,email.ilike.%${search}%`);
+    const sanitized = search.replace(/[,()"\\%*]/g, "").trim();
+    if (sanitized) {
+      query = query.or(`name.ilike.%${sanitized}%,email.ilike.%${sanitized}%`);
+    }
   }
 
   const from = (page - 1) * perPage;
@@ -77,6 +98,7 @@ export async function getUsers(
 }
 
 export async function createUser(formData: FormData): Promise<ActionResponse> {
+  const session = await requireAdminOnly();
   await requirePermission("user.create");
 
   const raw = {
@@ -95,10 +117,26 @@ export async function createUser(formData: FormData): Promise<ActionResponse> {
     };
   }
 
+  if (!isCallerSuperAdmin(session)) {
+    if (isSuperAdminRole(parsed.data.roleId)) {
+      return { success: false, message: "Hanya Super Admin yang dapat menetapkan role Super Admin" };
+    }
+    const { data: targetRole } = await supabaseAdmin
+      .from("Role")
+      .select("id, name")
+      .eq("id", parsed.data.roleId)
+      .maybeSingle();
+    if (isSuperAdminRole(targetRole?.id, targetRole?.name)) {
+      return { success: false, message: "Hanya Super Admin yang dapat menetapkan role Super Admin" };
+    }
+  }
+
+  const email = parsed.data.email.trim().toLowerCase();
+
   const { data: existing } = await supabaseAdmin
     .from("User")
     .select("id")
-    .eq("email", parsed.data.email)
+    .eq("email", email)
     .maybeSingle();
 
   if (existing) {
@@ -111,7 +149,7 @@ export async function createUser(formData: FormData): Promise<ActionResponse> {
   const { error } = await supabaseAdmin.from("User").insert({
     id,
     name: parsed.data.name,
-    email: parsed.data.email,
+    email,
     password: hashedPassword,
     roleId: parsed.data.roleId,
   });
@@ -126,6 +164,7 @@ export async function updateUser(
   id: string,
   formData: FormData
 ): Promise<ActionResponse> {
+  const session = await requireAdminOnly();
   await requirePermission("user.update");
 
   const raw = {
@@ -145,9 +184,53 @@ export async function updateUser(
     };
   }
 
+  const { data: existingUser } = await supabaseAdmin
+    .from("User")
+    .select("id, roleId, role:Role(id, name)")
+    .eq("id", id)
+    .maybeSingle();
+
+  if (!existingUser) {
+    return { success: false, message: "Pengguna tidak ditemukan" };
+  }
+
+  const existingRoleObj = Array.isArray(existingUser.role)
+    ? existingUser.role[0]
+    : existingUser.role;
+
+  if (!isCallerSuperAdmin(session)) {
+    if (isSuperAdminRole(existingUser.roleId, existingRoleObj?.name)) {
+      return { success: false, message: "Hanya Super Admin yang dapat mengubah akun Super Admin" };
+    }
+    if (isSuperAdminRole(parsed.data.roleId)) {
+      return { success: false, message: "Hanya Super Admin yang dapat menetapkan role Super Admin" };
+    }
+    const { data: targetRole } = await supabaseAdmin
+      .from("Role")
+      .select("id, name")
+      .eq("id", parsed.data.roleId)
+      .maybeSingle();
+    if (isSuperAdminRole(targetRole?.id, targetRole?.name)) {
+      return { success: false, message: "Hanya Super Admin yang dapat menetapkan role Super Admin" };
+    }
+  }
+
+  const email = parsed.data.email.trim().toLowerCase();
+
+  const { data: duplicateEmail } = await supabaseAdmin
+    .from("User")
+    .select("id")
+    .eq("email", email)
+    .neq("id", id)
+    .maybeSingle();
+
+  if (duplicateEmail) {
+    return { success: false, message: "Email sudah digunakan oleh pengguna lain" };
+  }
+
   const updateData: Record<string, any> = {
     name: parsed.data.name,
-    email: parsed.data.email,
+    email,
     roleId: parsed.data.roleId,
     updatedAt: new Date().toISOString(),
   };
@@ -156,8 +239,15 @@ export async function updateUser(
     updateData.avatar = parsed.data.avatar;
   }
 
-  if (parsed.data.password && parsed.data.password.length >= 6) {
-    updateData.password = await hash(parsed.data.password, 12);
+  const rawPassword = parsed.data.password;
+  if (rawPassword !== undefined && rawPassword.trim().length > 0) {
+    if (rawPassword.length < 6) {
+      return { success: false, message: "Password minimal 6 karakter" };
+    }
+    if (rawPassword.length > 72) {
+      return { success: false, message: "Password maksimal 72 karakter" };
+    }
+    updateData.password = await hash(rawPassword, 12);
   }
 
   const { error } = await supabaseAdmin
@@ -172,10 +262,29 @@ export async function updateUser(
 }
 
 export async function deleteUser(id: string): Promise<ActionResponse> {
-  const session = await requirePermission("user.delete");
+  const session = await requireAdminOnly();
+  await requirePermission("user.delete");
 
   if (session.user.id === id) {
     return { success: false, message: "Tidak dapat menghapus akun sendiri" };
+  }
+
+  const { data: targetUser } = await supabaseAdmin
+    .from("User")
+    .select("id, roleId, role:Role(id, name)")
+    .eq("id", id)
+    .maybeSingle();
+
+  if (!targetUser) {
+    return { success: false, message: "Pengguna tidak ditemukan" };
+  }
+
+  const targetRoleObj = Array.isArray(targetUser.role)
+    ? targetUser.role[0]
+    : targetUser.role;
+
+  if (!isCallerSuperAdmin(session) && isSuperAdminRole(targetUser.roleId, targetRoleObj?.name)) {
+    return { success: false, message: "Hanya Super Admin yang dapat menghapus akun Super Admin" };
   }
 
   const { error } = await supabaseAdmin.from("User").delete().eq("id", id);
@@ -196,6 +305,8 @@ function safeRevalidatePath(path: string) {
 }
 
 export async function getRoles() {
+  await requirePermission("role.read");
+
   try {
     // Ensure permissions are in sync
     await syncDatabasePermissions();
@@ -256,6 +367,8 @@ export async function getRoles() {
 }
 
 export async function getAllPermissions() {
+  await requirePermission("role.read");
+
   try {
     await syncDatabasePermissions();
 
@@ -279,12 +392,14 @@ export async function getAllPermissions() {
 }
 
 export async function createRole(formData: FormData): Promise<ActionResponse<{ id: string }>> {
+  await requireAdminOnly();
   await requirePermission("role.create");
 
   try {
     const name = (formData.get("name") as string)?.trim();
     const description = (formData.get("description") as string)?.trim() || null;
     const permissionIds = formData.getAll("permissions") as string[];
+    const uniquePermissionIds = Array.from(new Set(permissionIds.filter(Boolean)));
 
     if (!name) {
       return { success: false, message: "Nama role wajib diisi" };
@@ -301,6 +416,22 @@ export async function createRole(formData: FormData): Promise<ActionResponse<{ i
       return { success: false, message: `Role dengan nama "${name}" sudah ada` };
     }
 
+    // Validate permission IDs exist before creating role
+    if (uniquePermissionIds.length > 0) {
+      const { data: validPerms, error: permCheckErr } = await supabaseAdmin
+        .from("Permission")
+        .select("id")
+        .in("id", uniquePermissionIds);
+      if (permCheckErr) {
+        return { success: false, message: permCheckErr.message || "Gagal memvalidasi daftar permission" };
+      }
+      const validIds = new Set((validPerms || []).map((p: any) => p.id));
+      const invalidIds = uniquePermissionIds.filter((pId) => !validIds.has(pId));
+      if (invalidIds.length > 0) {
+        return { success: false, message: `Permission tidak valid: ${invalidIds.join(", ")}` };
+      }
+    }
+
     const id = `role_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
     // 1. Insert Role
@@ -315,11 +446,13 @@ export async function createRole(formData: FormData): Promise<ActionResponse<{ i
     if (roleErr) throw roleErr;
 
     // 2. Insert Permissions to Pivot Table
-    if (permissionIds.length > 0) {
-      const pivots = permissionIds.map((pId) => ({ A: pId, B: id }));
+    if (uniquePermissionIds.length > 0) {
+      const pivots = uniquePermissionIds.map((pId) => ({ A: pId, B: id }));
       const { error: pivotErr } = await supabaseAdmin.from("_PermissionToRole").insert(pivots);
       if (pivotErr) {
-        console.warn("createRole pivot insert warning:", pivotErr);
+        console.error("createRole pivot insert error:", pivotErr);
+        await supabaseAdmin.from("Role").delete().eq("id", id);
+        return { success: false, message: pivotErr.message || "Gagal menyimpan hak akses role" };
       }
     }
 
@@ -336,12 +469,14 @@ export async function updateRole(
   id: string,
   formData: FormData
 ): Promise<ActionResponse> {
+  const session = await requireAdminOnly();
   await requirePermission("role.update");
 
   try {
     const name = (formData.get("name") as string)?.trim();
     const description = (formData.get("description") as string)?.trim() || null;
     const permissionIds = formData.getAll("permissions") as string[];
+    const uniquePermissionIds = Array.from(new Set(permissionIds.filter(Boolean)));
 
     if (!name) {
       return { success: false, message: "Nama role wajib diisi" };
@@ -381,6 +516,42 @@ export async function updateRole(
       .eq("id", id)
       .maybeSingle();
 
+    if (!currentRole) {
+      return { success: false, message: "Role tidak ditemukan" };
+    }
+
+    // Prevent non-Super Admin from modifying role_superadmin or role_admin
+    if (!isCallerSuperAdmin(session) && isAdminOrSuperAdminRole(id, currentRole.name)) {
+      return { success: false, message: "Hanya Super Admin yang dapat mengubah hak akses role Admin atau Super Admin" };
+    }
+
+    // Prevent any caller from modifying their own role's permissions
+    const callerRoleId = String((session.user as any)?.roleId || "");
+    const callerRoleName = String((session.user as any)?.role || "").trim().toLowerCase();
+    const targetRoleName = String(currentRole.name || "").trim().toLowerCase();
+    if (
+      (callerRoleId && callerRoleId === id) ||
+      (!callerRoleId && callerRoleName && callerRoleName === targetRoleName)
+    ) {
+      return { success: false, message: "Tidak dapat mengubah hak akses role yang sedang Anda gunakan sendiri" };
+    }
+
+    // Validate permission IDs exist BEFORE deleting old pivots
+    if (uniquePermissionIds.length > 0) {
+      const { data: validPerms, error: permCheckErr } = await supabaseAdmin
+        .from("Permission")
+        .select("id")
+        .in("id", uniquePermissionIds);
+      if (permCheckErr) {
+        return { success: false, message: permCheckErr.message || "Gagal memvalidasi daftar permission" };
+      }
+      const validIds = new Set((validPerms || []).map((p: any) => p.id));
+      const invalidIds = uniquePermissionIds.filter((pId) => !validIds.has(pId));
+      if (invalidIds.length > 0) {
+        return { success: false, message: `Permission tidak valid: ${invalidIds.join(", ")}` };
+      }
+    }
+
     const isSystemRole =
       protectedRoleIds.includes(id) ||
       (currentRole?.name && protectedRoleNames.includes(currentRole.name.trim().toLowerCase()));
@@ -399,14 +570,23 @@ export async function updateRole(
 
     // 2. Sync Pivot Permissions (_PermissionToRole)
     // Delete existing links for this role
-    await supabaseAdmin.from("_PermissionToRole").delete().eq("B", id);
+    const { error: delPivotErr } = await supabaseAdmin
+      .from("_PermissionToRole")
+      .delete()
+      .eq("B", id);
+
+    if (delPivotErr) {
+      console.error("updateRole pivot delete error:", delPivotErr);
+      return { success: false, message: delPivotErr.message || "Gagal memperbarui hak akses role" };
+    }
 
     // Insert new links
-    if (permissionIds.length > 0) {
-      const pivots = permissionIds.map((pId) => ({ A: pId, B: id }));
+    if (uniquePermissionIds.length > 0) {
+      const pivots = uniquePermissionIds.map((pId) => ({ A: pId, B: id }));
       const { error: pivotErr } = await supabaseAdmin.from("_PermissionToRole").insert(pivots);
       if (pivotErr) {
-        console.warn("updateRole pivot insert warning:", pivotErr);
+        console.error("updateRole pivot insert error:", pivotErr);
+        return { success: false, message: pivotErr.message || "Gagal menyimpan hak akses role" };
       }
     }
 
@@ -420,6 +600,7 @@ export async function updateRole(
 }
 
 export async function deleteRole(id: string): Promise<ActionResponse> {
+  await requireAdminOnly();
   await requirePermission("role.delete");
 
   try {

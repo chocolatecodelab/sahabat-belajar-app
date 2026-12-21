@@ -7,6 +7,19 @@ import { z } from "zod";
 import slugify from "slugify";
 import type { ActionResponse } from "@/types";
 
+function sanitizeHtmlContent(html: string): string {
+  return html
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/<script\b[^>]*>/gi, "")
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, "")
+    .replace(/<iframe\b[^>]*\/?>/gi, "")
+    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, "")
+    .replace(/<object\b[^>]*\/?>/gi, "")
+    .replace(/<embed\b[^>]*\/?>/gi, "")
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/javascript\s*:/gi, "");
+}
+
 const pageSchema = z.object({
   title: z.string().min(1, "Judul wajib diisi").max(255),
   slug: z.string().optional(),
@@ -45,7 +58,10 @@ export async function getPages(
     `, { count: "exact" });
 
   if (search) {
-    query = query.or(`title.ilike.%${search}%,slug.ilike.%${search}%`);
+    const safeSearch = search.replace(/[,()"\\%*]/g, "").trim();
+    if (safeSearch) {
+      query = query.or(`title.ilike.%${safeSearch}%,slug.ilike.%${safeSearch}%`);
+    }
   }
   if (status && status !== "ALL") {
     query = query.eq("status", status);
@@ -79,6 +95,8 @@ export async function getPages(
 }
 
 export async function getPageById(id: string) {
+  await requirePermission("page.read");
+
   const { data: page } = await supabaseAdmin
     .from("Page")
     .select(`
@@ -150,6 +168,7 @@ export async function createPage(formData: FormData): Promise<ActionResponse> {
     .insert({
       id,
       ...parsed.data,
+      content: sanitizeHtmlContent(parsed.data.content),
       slug,
       authorId: session.user.id,
     })
@@ -194,10 +213,22 @@ export async function updatePage(
     parsed.data.slug ||
     slugify(parsed.data.title, { lower: true, strict: true });
 
+  const { data: existing } = await supabaseAdmin
+    .from("Page")
+    .select("id")
+    .eq("slug", slug)
+    .neq("id", id)
+    .maybeSingle();
+
+  if (existing) {
+    return { success: false, message: "Slug sudah digunakan" };
+  }
+
   const { error } = await supabaseAdmin
     .from("Page")
     .update({
       ...parsed.data,
+      content: sanitizeHtmlContent(parsed.data.content),
       slug,
       updatedAt: new Date().toISOString(),
     })

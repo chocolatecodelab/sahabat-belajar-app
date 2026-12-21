@@ -231,7 +231,15 @@ export const STANDARD_ROLES = [
     name: "Staf",
     description: "Mengelola pendaftaran/lead, siswa, jadwal, dan pembayaran (dilarang melihat honor tutor - BR-7)",
     permissionNames: ALL_SYSTEM_PERMISSIONS
-      .filter((p) => !p.name.startsWith("payout.") && !p.name.startsWith("role.create") && !p.name.startsWith("role.delete") && p.name !== "tutor.manage")
+      .filter(
+        (p) =>
+          !p.name.startsWith("user.") &&
+          !p.name.startsWith("role.") &&
+          !p.name.startsWith("menu.") &&
+          !p.name.startsWith("settings.") &&
+          !p.name.startsWith("payout.") &&
+          !(p.name.startsWith("tutor.") && p.name !== "tutor.read")
+      )
       .map((p) => p.name),
   },
   {

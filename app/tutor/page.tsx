@@ -6,7 +6,7 @@ import TutorPortalClient from "@/components/tutor/TutorPortalClient";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Portal Mandiri Tutor | Sahabat Belajar",
+  title: "Portal Mandiri Tutor",
   description: "Pantau jadwal mengajar, pengisian absensi & jurnal sesi, serta rekap honor mandiri tutor Sahabat Belajar.",
 };
 

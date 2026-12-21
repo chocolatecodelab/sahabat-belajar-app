@@ -1,7 +1,7 @@
 "use server";
 
 import { supabaseAdmin } from "@/lib/supabase";
-import { requirePermission } from "@/lib/auth";
+import { auth, requirePermission } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
 import type { ActionResponse } from "@/types";
 
@@ -173,10 +173,31 @@ export async function getLearningMaterials(
   category?: string
 ): Promise<LearningMaterial[]> {
   try {
+    let isPrivileged = false;
+    try {
+      const session = await auth();
+      const role = ((session?.user as any)?.role || "").toLowerCase();
+      if (
+        role.includes("admin") ||
+        role.includes("staf") ||
+        role.includes("staff") ||
+        role.includes("tutor") ||
+        role.includes("mentor")
+      ) {
+        isPrivileged = true;
+      }
+    } catch {
+      isPrivileged = false;
+    }
+
     let query = supabaseAdmin
       .from("LearningMaterial")
       .select("*")
       .order("createdAt", { ascending: false });
+
+    if (!isPrivileged) {
+      query = query.eq("isPublished", true);
+    }
 
     if (category && category !== "ALL") {
       query = query.eq("programCategory", category);
@@ -238,7 +259,7 @@ export async function createLearningMaterial(input: {
       subject: input.subject.trim().slice(0, 100),
       description: input.description?.trim().slice(0, 2000) || null,
       fileUrl: sanitizeFileUrl(input.fileUrl),
-      fileName: input.fileName.trim().slice(0, 150) || `${input.title.replace(/\s+/g, "_")}.pdf`,
+      fileName: input.fileName?.trim().slice(0, 150) || `${input.title.trim().replace(/\s+/g, "_")}.pdf`,
       fileSize: input.fileSize?.slice(0, 20) || "2.0 MB",
       authorTutor: input.authorTutor?.trim().slice(0, 100) || "Tim Akademik Sahabat Belajar",
       downloadCount: 0,
@@ -293,14 +314,26 @@ export async function updateLearningMaterial(
       updatedAt: new Date().toISOString(),
     };
 
-    if (input.title !== undefined) updatePayload.title = input.title.trim().slice(0, 200);
+    if (input.title !== undefined) {
+      const trimmedTitle = input.title.trim();
+      if (!trimmedTitle) {
+        return { success: false, message: "Judul modul tidak boleh kosong." };
+      }
+      updatePayload.title = trimmedTitle.slice(0, 200);
+    }
     if (input.programCategory !== undefined) {
       if (!VALID_PROGRAM_CATEGORIES.includes(input.programCategory)) {
         return { success: false, message: "Kategori program tidak valid." };
       }
       updatePayload.programCategory = input.programCategory;
     }
-    if (input.subject !== undefined) updatePayload.subject = input.subject.trim().slice(0, 100);
+    if (input.subject !== undefined) {
+      const trimmedSubject = input.subject.trim();
+      if (!trimmedSubject) {
+        return { success: false, message: "Mata pelajaran tidak boleh kosong." };
+      }
+      updatePayload.subject = trimmedSubject.slice(0, 100);
+    }
     if (input.description !== undefined) updatePayload.description = input.description?.trim().slice(0, 2000) || null;
     if (input.fileUrl !== undefined) updatePayload.fileUrl = sanitizeFileUrl(input.fileUrl);
     if (input.fileName !== undefined) updatePayload.fileName = input.fileName.trim().slice(0, 150);

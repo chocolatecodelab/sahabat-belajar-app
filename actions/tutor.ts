@@ -50,8 +50,10 @@ export async function getTutors(params?: {
       query = query.eq("status", params.status);
     }
     if (params?.search) {
-      const s = params.search.trim();
-      query = query.or(`name.ilike.%${s}%,phone.ilike.%${s}%`);
+      const s = params.search.trim().replace(/[,()"\\%*]/g, "");
+      if (s) {
+        query = query.or(`name.ilike.%${s}%,phone.ilike.%${s}%`);
+      }
     }
 
     const { data: tutors, error } = await query;
@@ -114,10 +116,27 @@ export async function getTutors(params?: {
 export async function createTutor(input: TutorInput): Promise<ActionResponse<{ id: string }>> {
   try {
     await requireAdminOnly();
-    if (!input.name || !input.phone) {
+    const trimmedName = input.name?.trim() || "";
+    const trimmedPhone = input.phone?.trim() || "";
+    if (!trimmedName || !trimmedPhone) {
       return {
         success: false,
         message: "Nama tutor dan nomor WhatsApp wajib diisi.",
+      };
+    }
+
+    const rate = input.ratePerSession ?? 100000;
+    if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0) {
+      return {
+        success: false,
+        message: "Tarif per sesi harus berupa angka valid dan tidak boleh negatif.",
+      };
+    }
+
+    if (input.status !== undefined && !Object.values(TutorStatus).includes(input.status)) {
+      return {
+        success: false,
+        message: "Status tutor tidak valid.",
       };
     }
 
@@ -126,11 +145,11 @@ export async function createTutor(input: TutorInput): Promise<ActionResponse<{ i
       .from("Tutor")
       .insert({
         id: tutorId,
-        name: input.name.trim(),
-        phone: input.phone.trim(),
+        name: trimmedName,
+        phone: trimmedPhone,
         email: input.email?.trim().toLowerCase() || null,
         expertise: input.expertise || [],
-        ratePerSession: input.ratePerSession || 100000,
+        ratePerSession: rate,
         status: input.status || "AKTIF",
         bio: input.bio || null,
         avatar: input.avatar || null,
@@ -173,9 +192,39 @@ export async function updateTutor(
 ): Promise<ActionResponse> {
   try {
     await requireAdminOnly();
+    if (input.name !== undefined && !input.name.trim()) {
+      return {
+        success: false,
+        message: "Nama tutor tidak boleh kosong.",
+      };
+    }
+    if (input.phone !== undefined && !input.phone.trim()) {
+      return {
+        success: false,
+        message: "Nomor WhatsApp tutor tidak boleh kosong.",
+      };
+    }
+    if (
+      input.ratePerSession !== undefined &&
+      (typeof input.ratePerSession !== "number" ||
+        !Number.isFinite(input.ratePerSession) ||
+        input.ratePerSession < 0)
+    ) {
+      return {
+        success: false,
+        message: "Tarif per sesi harus berupa angka valid dan tidak boleh negatif.",
+      };
+    }
+    if (input.status !== undefined && !Object.values(TutorStatus).includes(input.status)) {
+      return {
+        success: false,
+        message: "Status tutor tidak valid.",
+      };
+    }
+
     const updateData: any = { updatedAt: new Date().toISOString() };
-    if (input.name) updateData.name = input.name.trim();
-    if (input.phone) updateData.phone = input.phone.trim();
+    if (input.name !== undefined) updateData.name = input.name.trim();
+    if (input.phone !== undefined) updateData.phone = input.phone.trim();
     if (input.email !== undefined) updateData.email = input.email?.trim().toLowerCase() || null;
     if (input.expertise) updateData.expertise = input.expertise;
     if (input.ratePerSession !== undefined) updateData.ratePerSession = input.ratePerSession;
@@ -220,6 +269,12 @@ export async function toggleTutorStatus(
 ): Promise<ActionResponse> {
   try {
     await requireAdminOnly();
+    if (!Object.values(TutorStatus).includes(status)) {
+      return {
+        success: false,
+        message: "Status tutor tidak valid.",
+      };
+    }
     const { error } = await supabaseAdmin
       .from("Tutor")
       .update({ status, updatedAt: new Date().toISOString() })
@@ -269,13 +324,20 @@ export async function deleteTutor(id: string): Promise<ActionResponse> {
 
     if ((sessionCount && sessionCount > 0) || (payoutCount && payoutCount > 0)) {
       // Soft Deactivate: lindungi riwayat honor (BR-6) dan jurnal bimbingan siswa
-      await supabaseAdmin
+      const { error: softErr } = await supabaseAdmin
         .from("Tutor")
         .update({
           status: "NONAKTIF",
           updatedAt: new Date().toISOString(),
         })
         .eq("id", id);
+
+      if (softErr) {
+        return {
+          success: false,
+          message: softErr.message || "Gagal menonaktifkan data tutor.",
+        };
+      }
 
       await logActivity({
         actorName: "Admin Akademik",

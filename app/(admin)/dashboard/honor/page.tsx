@@ -7,7 +7,7 @@ import HonorManagerClient from "@/components/admin/HonorManagerClient";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Rekap Honor Tutor | Sahabat Belajar",
+  title: "Rekap Honor Tutor",
   description: "Manajemen dan rekapitulasi honorarium sesi bimbingan pengajar Sahabat Belajar.",
 };
 

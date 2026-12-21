@@ -9,8 +9,9 @@ export async function getAuditLogs(params?: {
   search?: string;
   limit?: number;
 }): Promise<AuditLogEntry[]> {
+  await requireStaffOrAdmin();
+
   try {
-    await requireStaffOrAdmin();
     let logs = await readAuditLogs();
 
     if (params?.entity && params.entity !== "ALL") {
@@ -25,13 +26,13 @@ export async function getAuditLogs(params?: {
       const q = params.search.toLowerCase().trim();
       logs = logs.filter(
         (l) =>
-          l.targetName.toLowerCase().includes(q) ||
-          l.details.toLowerCase().includes(q) ||
-          l.actorName.toLowerCase().includes(q)
+          (l.targetName || "").toLowerCase().includes(q) ||
+          (l.details || "").toLowerCase().includes(q) ||
+          (l.actorName || "").toLowerCase().includes(q)
       );
     }
 
-    const limit = params?.limit || 200;
+    const limit = Math.min(Math.max(1, Number(params?.limit) || 200), 1000);
     return logs.slice(0, limit);
   } catch (error) {
     console.error("getAuditLogs error:", error);

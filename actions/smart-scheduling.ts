@@ -1,7 +1,7 @@
 "use server";
 
 import { supabaseAdmin } from "@/lib/supabase";
-import { auth } from "@/lib/auth";
+import { requireOperationalOrTutor, requireStaffOrAdmin } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
 import type { ActionResponse } from "@/types";
 import { SessionStatus } from "@prisma/client";
@@ -68,21 +68,41 @@ let currentAvailabilityState: TutorAvailabilityGrid = JSON.parse(
 // 1. GET AVAILABILITY MATRIX
 // ==========================================
 export async function getTutorAvailabilityMatrix(): Promise<TutorAvailabilityGrid> {
+  await requireOperationalOrTutor();
   return currentAvailabilityState;
 }
 
 // ==========================================
 // 2. TOGGLE TUTOR AVAILABILITY SLOT
 // ==========================================
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export async function toggleTutorAvailabilitySlot(
   tutorId: string,
   dayOfWeek: number,
   slotKey: TimeSlotKey,
   isAvailable: boolean
 ): Promise<ActionResponse<TutorAvailabilityGrid>> {
+  await requireStaffOrAdmin();
+
   try {
-    if (!currentAvailabilityState[tutorId]) {
-      currentAvailabilityState[tutorId] = {
+    const trimmedTutorId = typeof tutorId === "string" ? tutorId.trim() : "";
+    if (!trimmedTutorId || FORBIDDEN_OBJECT_KEYS.has(trimmedTutorId)) {
+      return {
+        success: false,
+        message: "ID tutor tidak valid.",
+      };
+    }
+
+    if (!Number.isInteger(dayOfWeek) || dayOfWeek < 0 || dayOfWeek > 6) {
+      return {
+        success: false,
+        message: "Hari tidak valid (harus bilangan bulat 0-6).",
+      };
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(currentAvailabilityState, trimmedTutorId)) {
+      currentAvailabilityState[trimmedTutorId] = {
         0: { pagi: false, siang: false, sore: false, malam: false },
         1: { pagi: false, siang: false, sore: false, malam: false },
         2: { pagi: false, siang: false, sore: false, malam: false },
@@ -93,8 +113,8 @@ export async function toggleTutorAvailabilitySlot(
       };
     }
 
-    if (!currentAvailabilityState[tutorId][dayOfWeek]) {
-      currentAvailabilityState[tutorId][dayOfWeek] = {
+    if (!currentAvailabilityState[trimmedTutorId][dayOfWeek]) {
+      currentAvailabilityState[trimmedTutorId][dayOfWeek] = {
         pagi: false,
         siang: false,
         sore: false,
@@ -102,7 +122,7 @@ export async function toggleTutorAvailabilitySlot(
       };
     }
 
-    currentAvailabilityState[tutorId][dayOfWeek][slotKey] = isAvailable;
+    currentAvailabilityState[trimmedTutorId][dayOfWeek][slotKey] = isAvailable;
 
     revalidatePath("/dashboard/jadwal");
 
@@ -131,20 +151,14 @@ export async function calculateSmartTutorRecommendations(params: {
   endTime: string;   // "17:30"
   mode?: "ONLINE" | "HOME_VISIT";
 }): Promise<TutorRecommendation[]> {
+  const session = await requireStaffOrAdmin();
+
   try {
     const { programName = "", programCategory = "", studentId, dateStr, startTime, endTime, mode = "ONLINE" } = params;
 
     // BR-7 Server-side privacy: Tarif honor tutor hanya boleh dilihat oleh Admin / Super Admin (bukan Staf)
-    let isAdmin = process.env.IS_INTERNAL_CLI_TEST === "true";
-    if (!isAdmin) {
-      try {
-        const session = await auth();
-        const role = ((session?.user as any)?.role || "").toLowerCase();
-        isAdmin = role.includes("admin") || role.includes("super");
-      } catch {
-        isAdmin = false;
-      }
-    }
+    const role = String((session.user as any)?.role || "").toLowerCase();
+    const isAdmin = role.includes("admin") || role.includes("super");
 
     const startDateTime = new Date(`${dateStr}T${startTime}:00`);
     const endDateTime = new Date(`${dateStr}T${endTime}:00`);
@@ -320,17 +334,31 @@ export async function simulateRecurringSessions(params: {
   startDateStr: string; // "YYYY-MM-DD"
   startTime: string;    // "16:00"
   endTime: string;      // "17:30"
-  weeksCount: number;   // 1 s/d 12
+  weeksCount: number;   // 1 s/d 52
 }): Promise<RecurrenceSimulationItem[]> {
+  await requireStaffOrAdmin();
+
   try {
     const { tutorId, studentIds, startDateStr, startTime, endTime, weeksCount } = params;
+    if (!Number.isFinite(weeksCount) || weeksCount < 1) {
+      return [];
+    }
+    const safeWeeksCount = Math.min(52, Math.max(1, Math.floor(weeksCount)));
+
     const baseStart = new Date(`${startDateStr}T${startTime}:00`);
     const baseEnd = new Date(`${startDateStr}T${endTime}:00`);
+    if (
+      Number.isNaN(baseStart.getTime()) ||
+      Number.isNaN(baseEnd.getTime()) ||
+      baseStart >= baseEnd
+    ) {
+      return [];
+    }
 
     const results: RecurrenceSimulationItem[] = [];
 
-    // Fetch all existing sessions for this tutor and students within the range
-    const maxEnd = new Date(baseEnd.getTime() + (weeksCount - 1) * 7 * 24 * 60 * 60 * 1000);
+    // Fetch all existing sessions overlapping the recurring range
+    const maxEnd = new Date(baseEnd.getTime() + (safeWeeksCount - 1) * 7 * 24 * 60 * 60 * 1000);
     const { data: existingSessions } = await supabaseAdmin
       .from("Session")
       .select(`
@@ -338,10 +366,10 @@ export async function simulateRecurringSessions(params: {
         participants:SessionParticipant(studentId)
       `)
       .neq("status", SessionStatus.DIBATALKAN)
-      .gte("startAt", baseStart.toISOString())
-      .lte("endAt", maxEnd.toISOString());
+      .lt("startAt", maxEnd.toISOString())
+      .gt("endAt", baseStart.toISOString());
 
-    for (let w = 0; w < weeksCount; w++) {
+    for (let w = 0; w < safeWeeksCount; w++) {
       const curStart = new Date(baseStart.getTime() + w * 7 * 24 * 60 * 60 * 1000);
       const curEnd = new Date(baseEnd.getTime() + w * 7 * 24 * 60 * 60 * 1000);
 

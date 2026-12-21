@@ -6,7 +6,7 @@ import AdminMenuClient from "@/components/admin/AdminMenuClient";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Kelola Menu Sidebar | Sahabat Belajar",
+  title: "Kelola Menu Sidebar",
   description: "Pengaturan susunan menu navigasi dan permission guard sidebar dashboard",
 };
 

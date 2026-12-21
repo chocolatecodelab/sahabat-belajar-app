@@ -384,6 +384,28 @@ const SIBLINGS_MAP: Record<string, StudentPortalData> = {
   },
 };
 
+function isDemoUserId(userId?: string | null): boolean {
+  if (!userId) return false;
+  return (
+    Boolean(SIBLINGS_MAP[userId]) ||
+    userId.startsWith("std_demo_") ||
+    userId.startsWith("demo_")
+  );
+}
+
+function sanitizeProofFileUrl(url?: string | null): { valid: boolean; value: string | null } {
+  if (!url || !url.trim()) {
+    return { valid: true, value: null };
+  }
+  const trimmed = url.trim();
+  const isSafeRelative = trimmed.startsWith("/") && !trimmed.startsWith("//");
+  const isSafeHttp = trimmed.startsWith("https://") || trimmed.startsWith("http://");
+  if (isSafeRelative || isSafeHttp) {
+    return { valid: true, value: trimmed };
+  }
+  return { valid: false, value: null };
+}
+
 export async function getStudentPortalData(
   targetStudentId?: string
 ): Promise<ActionResponse<StudentPortalData>> {
@@ -396,44 +418,85 @@ export async function getStudentPortalData(
     const userId = session.user.id;
     const userRole = ((session.user as any)?.role || "").toLowerCase();
     const isAdminOrStaff = userRole.includes("admin") || userRole.includes("super") || userRole.includes("staf");
+    const callerIsDemoUser = isDemoUserId(userId);
 
-    let effectiveTargetId = targetStudentId;
+    let effectiveTargetId = targetStudentId?.trim() || undefined;
+    let verifiedParentPhone: string | null = null;
+    let hasVerifiedDemoSiblingAccess = false;
 
     // Security IDOR Protection (SB-QA-FUN-002):
-    // Jika bukan Admin/Staf, pastikan targetStudentId adalah akun milik user atau saudaranya (multi-anak)
-    if (effectiveTargetId && !isAdminOrStaff) {
+    // Fail-closed untuk non-Admin/Staf: query Student strictly by userId
+    if (!isAdminOrStaff) {
       const { data: myStudents } = await supabaseAdmin
         .from("Student")
         .select("id, parentPhone")
         .eq("userId", userId);
 
-      if (myStudents && myStudents.length > 0) {
+      if (!myStudents || myStudents.length === 0) {
+        if (callerIsDemoUser) {
+          const demoKey = effectiveTargetId || (SIBLINGS_MAP[userId] ? userId : "std_demo_01");
+          const callerDemo = SIBLINGS_MAP[userId];
+          const requestedDemo = SIBLINGS_MAP[demoKey];
+          const canAccessDemo =
+            Boolean(requestedDemo) &&
+            (!effectiveTargetId ||
+              demoKey === userId ||
+              (Boolean(callerDemo?.student.parentPhone) &&
+                requestedDemo.student.parentPhone === callerDemo?.student.parentPhone));
+
+          if (canAccessDemo && requestedDemo) {
+            return { success: true, data: requestedDemo };
+          }
+          return {
+            success: false,
+            message: "Akses ditolak: Anda tidak berhak mengakses data siswa tersebut.",
+          };
+        }
+
+        // Fail-closed: tolak targetStudentId acak maupun fallback demo untuk akun non-demo tanpa relasi Student
+        return {
+          success: false,
+          message: effectiveTargetId
+            ? "Akses ditolak: Data siswa belum ditautkan ke akun Anda."
+            : "Data siswa belum ditautkan ke akun Anda.",
+        };
+      }
+
+      verifiedParentPhone =
+        myStudents.find((s: any) => Boolean(s.parentPhone?.trim()))?.parentPhone?.trim() || null;
+
+      if (effectiveTargetId) {
         const isOwner = myStudents.some((s: any) => s.id === effectiveTargetId);
         if (!isOwner) {
-          // Periksa apakah memiliki nomor telepon wali yang sama (sibling DB atau demo family)
-          const myParentPhone = myStudents[0].parentPhone;
           const demoSibling = SIBLINGS_MAP[effectiveTargetId];
           const isAllowedDemoSibling =
+            Boolean(verifiedParentPhone) &&
             Boolean(demoSibling) &&
-            demoSibling.student.parentPhone === myParentPhone;
+            demoSibling.student.parentPhone === verifiedParentPhone;
 
-          if (!isAllowedDemoSibling) {
+          if (isAllowedDemoSibling) {
+            hasVerifiedDemoSiblingAccess = true;
+          } else {
             const { data: requestedStudent } = await supabaseAdmin
               .from("Student")
               .select("parentPhone")
               .eq("id", effectiveTargetId)
               .maybeSingle();
 
-            if (!requestedStudent || requestedStudent.parentPhone !== myParentPhone) {
+            if (
+              !verifiedParentPhone ||
+              !requestedStudent ||
+              requestedStudent.parentPhone?.trim() !== verifiedParentPhone
+            ) {
               // Akses ditolak ke ID siswa asing! Paksa kembali ke ID siswa milik sendiri
               effectiveTargetId = myStudents[0].id;
             }
           }
         }
+      } else {
+        effectiveTargetId = myStudents[0].id;
       }
     }
-
-    const requestedId = effectiveTargetId || "std_demo_01";
 
     // 1. Check if Supabase has student data
     let student: any = null;
@@ -462,12 +525,24 @@ export async function getStudentPortalData(
       student = userStudents[0];
     }
 
-    // Fallback to sample data for smooth demonstration
+    // Fallback to sample data ONLY when explicitly allowed:
+    // - Admin/Staff explicitly requested a SIBLINGS_MAP key
+    // - Caller is a verified demo user ID
+    // - Verified sibling of the demo family (matching non-empty parentPhone)
     if (!student) {
-      const demoData = SIBLINGS_MAP[requestedId] || SIBLINGS_MAP["std_demo_01"];
+      if (
+        effectiveTargetId &&
+        SIBLINGS_MAP[effectiveTargetId] &&
+        (isAdminOrStaff || callerIsDemoUser || hasVerifiedDemoSiblingAccess)
+      ) {
+        return {
+          success: true,
+          data: SIBLINGS_MAP[effectiveTargetId],
+        };
+      }
       return {
-        success: true,
-        data: demoData,
+        success: false,
+        message: "Data siswa belum ditautkan ke akun Anda.",
       };
     }
 
@@ -640,8 +715,8 @@ export async function getStudentPortalData(
   } catch (error) {
     console.error("getStudentPortalData error:", error);
     return {
-      success: true,
-      data: SIBLINGS_MAP["std_demo_01"],
+      success: false,
+      message: "Gagal memuat data portal siswa.",
     };
   }
 }
@@ -666,10 +741,22 @@ export async function submitStudentPaymentConfirmation(input: {
       };
     }
 
-    if (!input.amount || input.amount <= 0) {
+    if (
+      !Number.isInteger(input.amount) ||
+      input.amount <= 0 ||
+      input.amount > 100_000_000
+    ) {
       return {
         success: false,
-        message: "Nominal pembayaran harus lebih besar dari Rp 0.",
+        message: "Nominal pembayaran harus berupa bilangan bulat antara Rp 1 hingga Rp 100.000.000.",
+      };
+    }
+
+    const sanitizedProof = sanitizeProofFileUrl(input.proofFile);
+    if (!sanitizedProof.valid) {
+      return {
+        success: false,
+        message: "Tautan bukti pembayaran tidak valid. Gunakan path relatif (/) atau URL http(s)://.",
       };
     }
 
@@ -679,28 +766,53 @@ export async function submitStudentPaymentConfirmation(input: {
       userRole.includes("super") ||
       userRole.includes("staf");
 
-    // QA-FUNC-002: Ownership & Sibling Verification for Non-Admin/Staff callers
-    const isDemoStudent = input.studentId.startsWith("std_demo_") || input.studentId === "student_01";
-    if (!isAdminOrStaff && !isDemoStudent) {
+    const isDemoStudent = Boolean(SIBLINGS_MAP[input.studentId]);
+
+    // QA-FUNC-002: Strict Fail-Closed Ownership & Sibling Verification for Non-Admin/Staff callers
+    if (!isAdminOrStaff) {
       const userId = (session.user as any)?.id;
-      const userName = (session.user as any)?.name || "";
+      if (!userId) {
+        return {
+          success: false,
+          message: "Akses ditolak: Akun siswa tidak ditemukan.",
+        };
+      }
 
       const { data: myStudents } = await supabaseAdmin
         .from("Student")
         .select("id, parentPhone")
-        .or(`userId.eq.${userId},name.ilike.%${userName}%`);
+        .eq("userId", userId);
 
-      if (myStudents && myStudents.length > 0) {
-        const isDirectOwner = myStudents.some((s: any) => s.id === input.studentId);
-        if (!isDirectOwner) {
-          const myParentPhone = myStudents[0].parentPhone;
+      if (!myStudents || myStudents.length === 0) {
+        return {
+          success: false,
+          message: "Akses ditolak: Akun siswa tidak ditemukan.",
+        };
+      }
+
+      const isDirectOwner = myStudents.some((s: any) => s.id === input.studentId);
+      if (!isDirectOwner) {
+        const myParentPhone =
+          myStudents.find((s: any) => Boolean(s.parentPhone?.trim()))?.parentPhone?.trim() || null;
+
+        const demoSibling = SIBLINGS_MAP[input.studentId];
+        const isAllowedDemoSibling =
+          Boolean(myParentPhone) &&
+          Boolean(demoSibling) &&
+          demoSibling.student.parentPhone === myParentPhone;
+
+        if (!isAllowedDemoSibling) {
           const { data: targetStudent } = await supabaseAdmin
             .from("Student")
             .select("parentPhone")
             .eq("id", input.studentId)
             .maybeSingle();
 
-          if (!targetStudent || targetStudent.parentPhone !== myParentPhone) {
+          if (
+            !myParentPhone ||
+            !targetStudent ||
+            targetStudent.parentPhone?.trim() !== myParentPhone
+          ) {
             return {
               success: false,
               message: "Akses ditolak: Anda hanya dapat mengirim konfirmasi pembayaran untuk akun siswa Anda sendiri.",
@@ -729,7 +841,7 @@ export async function submitStudentPaymentConfirmation(input: {
         amount: input.amount,
         paidAt: now,
         method: input.bankDestination || "TRANSFER_BANK",
-        proofFile: input.proofFile || null,
+        proofFile: sanitizedProof.value,
         status: "BELUM", // Valid enum PaymentStatus (BELUM | SEBAGIAN | LUNAS)
         notes: `[MENUNGGU VERIFIKASI] Konfirmasi Mandiri Siswa: ${input.studentName} (${input.packageName}). Pengirim: ${input.senderAccountName}. Catatan: ${input.notes || "-"}`,
         updatedAt: now,
@@ -755,7 +867,7 @@ export async function submitStudentPaymentConfirmation(input: {
           paidAt: now,
           method: input.bankDestination || "QRIS",
           status: "MENUNGGU_VERIFIKASI",
-          proofFile: input.proofFile || null,
+          proofFile: sanitizedProof.value,
           notes: `[MENUNGGU VERIFIKASI] Konfirmasi Mandiri Siswa: ${input.studentName}. Pengirim: ${input.senderAccountName}. Catatan: ${input.notes || "-"}`,
         });
       }

@@ -312,6 +312,53 @@ const SAMPLE_SESSIONS: Record<string, StudentExamSession> = {
 };
 
 // ==========================================
+// AUTHORIZATION & OWNERSHIP HELPERS
+// ==========================================
+const VALID_CATEGORIES = ["CPNS_BUMN", "UTBK_SNBT", "TOEFL_IELTS", "K12", "KEDINASAN"] as const;
+
+function isStaffOrTutorRole(role?: string): boolean {
+  const normalized = (role || "").toLowerCase();
+  return (
+    normalized.includes("admin") ||
+    normalized.includes("super") ||
+    normalized.includes("staf") ||
+    normalized.includes("tutor") ||
+    normalized.includes("mentor")
+  );
+}
+
+async function resolveAllowedStudentIds(userId: string): Promise<Set<string>> {
+  const allowedIds = new Set<string>([userId]);
+  try {
+    const { data: ownStudents } = await supabaseAdmin
+      .from("Student")
+      .select("id, parentPhone")
+      .eq("userId", userId);
+
+    const parentPhones = new Set<string>();
+    for (const st of ownStudents || []) {
+      if (st?.id) allowedIds.add(st.id);
+      const phone = typeof st?.parentPhone === "string" ? st.parentPhone.trim() : "";
+      if (phone) parentPhones.add(phone);
+    }
+
+    if (parentPhones.size > 0) {
+      const { data: siblingStudents } = await supabaseAdmin
+        .from("Student")
+        .select("id")
+        .in("parentPhone", Array.from(parentPhones));
+
+      for (const sib of siblingStudents || []) {
+        if (sib?.id) allowedIds.add(sib.id);
+      }
+    }
+  } catch (err) {
+    console.error("resolveAllowedStudentIds error:", err);
+  }
+  return allowedIds;
+}
+
+// ==========================================
 // ACTIONS IMPLEMENTATION
 // ==========================================
 
@@ -341,7 +388,27 @@ export async function getExams(category?: string): Promise<ExamItem[]> {
   }
 }
 
-export async function getExamById(id: string): Promise<ExamItem | null> {
+export async function getExamById(
+  id: string,
+  options?: { includeAnswers?: boolean }
+): Promise<ExamItem | null> {
+  const session = await auth();
+  if (!session?.user) {
+    return null;
+  }
+
+  const userRole = (session.user as any)?.role;
+  const shouldStripAnswers = !isStaffOrTutorRole(userRole) && !options?.includeAnswers;
+
+  const sanitizeQuestions = (questions: ExamQuestion[]): ExamQuestion[] => {
+    if (!shouldStripAnswers) return questions;
+    return questions.map((q) => ({
+      ...q,
+      correctKey: "",
+      explanation: null,
+    }));
+  };
+
   try {
     const { data, error } = await supabaseAdmin
       .from("Exam")
@@ -354,17 +421,19 @@ export async function getExamById(id: string): Promise<ExamItem | null> {
       if (fallback) {
         return {
           ...fallback,
-          questions: SAMPLE_QUESTIONS[id] || [],
+          questions: sanitizeQuestions(SAMPLE_QUESTIONS[id] || []),
         };
       }
       return null;
     }
 
+    const sortedQuestions = (data.questions || []).sort(
+      (a: any, b: any) => a.questionNumber - b.questionNumber
+    ) as ExamQuestion[];
+
     return {
       ...data,
-      questions: (data.questions || []).sort(
-        (a: any, b: any) => a.questionNumber - b.questionNumber
-      ),
+      questions: sanitizeQuestions(sortedQuestions),
     } as ExamItem;
   } catch (err) {
     console.error("getExamById error:", err);
@@ -372,7 +441,7 @@ export async function getExamById(id: string): Promise<ExamItem | null> {
     if (fallback) {
       return {
         ...fallback,
-        questions: SAMPLE_QUESTIONS[id] || [],
+        questions: sanitizeQuestions(SAMPLE_QUESTIONS[id] || []),
       };
     }
     return null;
@@ -409,8 +478,7 @@ export async function createExam(input: {
       return { success: false, message: "Judul paket ujian wajib diisi." };
     }
 
-    const VALID_CATEGORIES = ["CPNS_BUMN", "UTBK_SNBT", "TOEFL_IELTS", "K12", "KEDINASAN"];
-    const category = VALID_CATEGORIES.includes(input.category)
+    const category = (VALID_CATEGORIES as readonly string[]).includes(input.category)
       ? (input.category as ExamItem["category"])
       : "CPNS_BUMN";
 
@@ -432,7 +500,7 @@ export async function createExam(input: {
     ]);
 
     if (error) {
-      console.warn("Supabase insert Exam warning:", error.message);
+      return { success: false, message: error.message || "Gagal menyimpan paket ujian." };
     }
 
     SAMPLE_EXAMS.unshift({
@@ -494,12 +562,20 @@ export async function createExamQuestion(input: {
     }
 
     const id = "q_" + Date.now();
-    const { data: countData } = await supabaseAdmin
+    const { data: existingQuestions, error: existingErr } = await supabaseAdmin
       .from("ExamQuestion")
-      .select("id")
+      .select("questionNumber")
       .eq("examId", input.examId);
 
-    const questionNumber = (countData?.length || 0) + 1;
+    if (existingErr) {
+      return { success: false, message: existingErr.message || "Gagal memeriksa nomor soal." };
+    }
+
+    const maxQuestionNumber = (existingQuestions || []).reduce(
+      (max: number, row: any) => Math.max(max, Number(row?.questionNumber) || 0),
+      0
+    );
+    const questionNumber = maxQuestionNumber + 1;
 
     const { error } = await supabaseAdmin.from("ExamQuestion").insert([
       {
@@ -516,13 +592,16 @@ export async function createExamQuestion(input: {
       },
     ]);
 
-    if (!error) {
-      // Update total questions on Exam
-      await supabaseAdmin
-        .from("Exam")
-        .update({ totalQuestions: questionNumber })
-        .eq("id", input.examId);
+    if (error) {
+      return { success: false, message: error.message || "Gagal menyimpan butir soal." };
     }
+
+    // Update total questions on Exam
+    const totalQuestions = (existingQuestions?.length || 0) + 1;
+    await supabaseAdmin
+      .from("Exam")
+      .update({ totalQuestions })
+      .eq("id", input.examId);
 
     if (!SAMPLE_QUESTIONS[input.examId]) {
       SAMPLE_QUESTIONS[input.examId] = [];
@@ -561,30 +640,35 @@ export async function submitExamSession(input: {
     }
 
     const userRole = (session.user as any)?.role;
-    const allowedDemoSiblingIds = ["student_01", "std_demo_01", "std_demo_02", "std_demo_03"];
-    let studentId = input.studentId;
+    const isStaffOrTutor = isStaffOrTutorRole(userRole);
+    let studentId = input.studentId?.trim() || "";
     let studentName = input.studentName || session.user.name || "Siswa";
-    if (userRole === "Siswa") {
-      const isValidSibling = allowedDemoSiblingIds.includes(input.studentId);
-      if (!isValidSibling) {
-        // Pastikan jika input.studentId bukan sibling demo, cek apakah milik user sendiri atau gunakan session.user.id
+
+    if (!isStaffOrTutor) {
+      const allowedIds = await resolveAllowedStudentIds(session.user.id);
+      if (studentId) {
+        if (!allowedIds.has(studentId)) {
+          return {
+            success: false,
+            message: "Akses ditolak: Anda tidak dapat mengirim ujian atas nama siswa lain.",
+          };
+        }
+      } else {
         const { data: myStudent } = await supabaseAdmin
           .from("Student")
           .select("id, name")
           .eq("userId", session.user.id)
+          .limit(1)
           .maybeSingle();
 
-        if (myStudent && (!input.studentId || input.studentId === myStudent.id)) {
-          studentId = myStudent.id;
-          studentName = input.studentName || myStudent.name || session.user.name || "Siswa";
-        } else if (!input.studentId) {
-          studentId = session.user.id;
-          studentName = session.user.name || "Siswa";
-        }
+        studentId = myStudent?.id || session.user.id;
+        studentName = input.studentName || myStudent?.name || session.user.name || "Siswa";
       }
+    } else if (!studentId) {
+      studentId = session.user.id;
     }
 
-    const exam = await getExamById(input.examId);
+    const exam = await getExamById(input.examId, { includeAnswers: true });
     if (!exam) {
       return { success: false, message: "Ujian tidak ditemukan" };
     }
@@ -673,47 +757,53 @@ export async function submitExamSession(input: {
 }
 
 export async function getStudentExamHistory(studentId?: string): Promise<StudentExamSession[]> {
-  const filterSamplesByStudent = (targetId: string) => {
-    const allSamples = Object.values(SAMPLE_SESSIONS);
-    if (targetId === "std_demo_01") {
-      return allSamples.filter((s) => s.studentId === "std_demo_01");
-    }
-    if (targetId === "std_demo_02") {
-      return allSamples.filter((s) => s.studentId === "std_demo_02");
-    }
-    if (targetId === "std_demo_03") {
-      return allSamples.filter((s) => s.studentId === "std_demo_03");
-    }
-    return allSamples.filter(
-      (s) => s.studentId === targetId || s.studentId === "student_01"
-    );
-  };
-
   const session = await auth();
-  const targetStudentId = studentId || session?.user?.id || "student_01";
+  if (!session?.user) {
+    return [];
+  }
+
+  const userRole = (session.user as any)?.role;
+  const isStaffOrTutor = isStaffOrTutorRole(userRole);
+  let verifiedId = studentId?.trim() || "";
+
+  if (!isStaffOrTutor) {
+    const allowedIds = await resolveAllowedStudentIds(session.user.id);
+    if (verifiedId) {
+      if (!allowedIds.has(verifiedId)) {
+        return [];
+      }
+    } else {
+      const { data: myStudent } = await supabaseAdmin
+        .from("Student")
+        .select("id")
+        .eq("userId", session.user.id)
+        .limit(1)
+        .maybeSingle();
+
+      verifiedId = myStudent?.id || session.user.id;
+    }
+  } else if (!verifiedId) {
+    verifiedId = session.user.id;
+  }
+
+  const filterSamplesByStudent = (targetId: string) =>
+    Object.values(SAMPLE_SESSIONS).filter((s) => s.studentId === targetId);
 
   try {
-    let query = supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("StudentExamSession")
       .select("*, exam:Exam(*)")
+      .eq("studentId", verifiedId)
       .order("createdAt", { ascending: false });
 
-    const isSpecificDemoSibling = ["std_demo_01", "std_demo_02", "std_demo_03"].includes(targetStudentId);
-    if (isSpecificDemoSibling) {
-      query = query.eq("studentId", targetStudentId);
-    } else if (targetStudentId) {
-      query = query.or(`studentId.eq.${targetStudentId},studentId.eq.student_01,studentId.eq.user_siswa_01`);
-    }
-
-    const { data, error } = await query;
     if (error || !data || data.length === 0) {
-      return filterSamplesByStudent(targetStudentId);
+      return filterSamplesByStudent(verifiedId);
     }
 
     return data as StudentExamSession[];
   } catch (err) {
     console.error("getStudentExamHistory error:", err);
-    return filterSamplesByStudent(targetStudentId);
+    return filterSamplesByStudent(verifiedId);
   }
 }
 
@@ -745,9 +835,20 @@ export async function updateExam(
     }
 
     const updatePayload: Record<string, any> = {};
-    if (input.title !== undefined) updatePayload.title = input.title.trim().slice(0, 200);
+    if (input.title !== undefined) {
+      const trimmedTitle = input.title.trim().slice(0, 200);
+      if (!trimmedTitle) {
+        return { success: false, message: "Judul paket ujian tidak boleh kosong." };
+      }
+      updatePayload.title = trimmedTitle;
+    }
     if (input.description !== undefined) updatePayload.description = input.description.trim().slice(0, 1000);
-    if (input.category !== undefined) updatePayload.category = input.category;
+    if (input.category !== undefined) {
+      if (!(VALID_CATEGORIES as readonly string[]).includes(input.category)) {
+        return { success: false, message: "Kategori paket ujian tidak valid." };
+      }
+      updatePayload.category = input.category;
+    }
     if (input.durationMinutes !== undefined) updatePayload.durationMinutes = Math.min(Math.max(Number(input.durationMinutes) || 90, 5), 360);
     if (input.passingGrade !== undefined) updatePayload.passingGrade = Math.max(Number(input.passingGrade) || 0, 0);
     if (input.isActive !== undefined) updatePayload.isActive = !!input.isActive;
@@ -759,7 +860,7 @@ export async function updateExam(
       .eq("id", id);
 
     if (error) {
-      console.warn("Supabase update Exam warning:", error.message);
+      return { success: false, message: error.message || "Gagal memperbarui paket ujian." };
     }
 
     const idx = SAMPLE_EXAMS.findIndex((e) => e.id === id);
@@ -792,11 +893,14 @@ export async function deleteExam(id: string): Promise<ActionResponse> {
       return { success: false, message: "Akses ditolak: Anda tidak memiliki hak akses menghapus paket ujian." };
     }
 
-    await supabaseAdmin.from("ExamQuestion").delete().eq("examId", id);
-    const { error } = await supabaseAdmin.from("Exam").delete().eq("id", id);
+    const { error: qError } = await supabaseAdmin.from("ExamQuestion").delete().eq("examId", id);
+    if (qError) {
+      return { success: false, message: qError.message || "Gagal menghapus butir soal paket ujian." };
+    }
 
+    const { error } = await supabaseAdmin.from("Exam").delete().eq("id", id);
     if (error) {
-      console.warn("Supabase delete Exam warning:", error.message);
+      return { success: false, message: error.message || "Gagal menghapus paket ujian." };
     }
 
     const idx = SAMPLE_EXAMS.findIndex((e) => e.id === id);
@@ -854,10 +958,11 @@ export async function updateExamQuestion(
     const { error } = await supabaseAdmin
       .from("ExamQuestion")
       .update(updatePayload)
-      .eq("id", id);
+      .eq("id", id)
+      .eq("examId", input.examId);
 
     if (error) {
-      console.warn("Supabase update ExamQuestion warning:", error.message);
+      return { success: false, message: error.message || "Gagal memperbarui butir soal." };
     }
 
     if (SAMPLE_QUESTIONS[input.examId]) {
@@ -897,10 +1002,11 @@ export async function deleteExamQuestion(id: string, examId: string): Promise<Ac
     const { error } = await supabaseAdmin
       .from("ExamQuestion")
       .delete()
-      .eq("id", id);
+      .eq("id", id)
+      .eq("examId", examId);
 
     if (error) {
-      console.warn("Supabase delete ExamQuestion warning:", error.message);
+      return { success: false, message: error.message || "Gagal menghapus butir soal." };
     }
 
     if (SAMPLE_QUESTIONS[examId]) {
@@ -929,49 +1035,43 @@ export async function deleteExamQuestion(id: string, examId: string): Promise<Ac
 }
 
 export async function getExamSessionResult(sessionId: string): Promise<StudentExamSession | null> {
-  try {
-    const session = await auth();
-    const userRole = (session?.user as any)?.role;
+  const session = await auth();
+  if (!session?.user) {
+    return null;
+  }
 
+  const userRole = (session.user as any)?.role;
+  const isStaffOrTutor = isStaffOrTutorRole(userRole);
+  const allowedIds = isStaffOrTutor
+    ? null
+    : await resolveAllowedStudentIds(session.user.id);
+
+  const verifyOwnership = (record: StudentExamSession | null): StudentExamSession | null => {
+    if (!record) return null;
+    if (isStaffOrTutor) return record;
+    if (!allowedIds || !allowedIds.has(record.studentId)) {
+      return null;
+    }
+    return record;
+  };
+
+  try {
     const { data, error } = await supabaseAdmin
       .from("StudentExamSession")
       .select("*, exam:Exam(*)")
       .eq("id", sessionId)
       .maybeSingle();
 
-    const allowedIds = new Set([
-      session?.user?.id,
-      "student_01",
-      "user_siswa_01",
-      "std_demo_01",
-      "std_demo_02",
-      "std_demo_03",
-    ]);
-
     if (!error && data) {
-      // Horizontal data isolation: If user is Siswa, verify ownership or sibling demo profile
-      if (userRole === "Siswa" && !allowedIds.has(data.studentId)) {
-        const { data: myStudent } = await supabaseAdmin
-          .from("Student")
-          .select("id")
-          .eq("userId", session?.user?.id || "")
-          .maybeSingle();
-
-        if (!myStudent || myStudent.id !== data.studentId) {
-          return null;
-        }
-      }
-      return data as StudentExamSession;
+      return verifyOwnership(data as StudentExamSession);
     }
 
     const fallback = SAMPLE_SESSIONS[sessionId] || null;
-    if (fallback && userRole === "Siswa" && !allowedIds.has(fallback.studentId)) {
-      return null;
-    }
-    return fallback;
+    return verifyOwnership(fallback);
   } catch (err) {
     console.error("getExamSessionResult error:", err);
-    return SAMPLE_SESSIONS[sessionId] || null;
+    const fallback = SAMPLE_SESSIONS[sessionId] || null;
+    return verifyOwnership(fallback);
   }
 }
 
@@ -1014,7 +1114,7 @@ export async function toggleExamStatus(id: string): Promise<ActionResponse<{ isA
       .eq("id", id);
 
     if (error) {
-      console.warn("Supabase toggleExamStatus warning:", error.message);
+      return { success: false, message: error.message || "Gagal mengubah status paket ujian." };
     }
 
     const idx = SAMPLE_EXAMS.findIndex((e) => e.id === id);
@@ -1050,7 +1150,7 @@ export async function duplicateExam(id: string): Promise<ActionResponse<{ id: st
       return { success: false, message: "Akses ditolak: Anda tidak memiliki izin menduplikasi paket ujian." };
     }
 
-    const sourceExam = await getExamById(id);
+    const sourceExam = await getExamById(id, { includeAnswers: true });
     if (!sourceExam) {
       return { success: false, message: "Paket ujian sumber tidak ditemukan." };
     }

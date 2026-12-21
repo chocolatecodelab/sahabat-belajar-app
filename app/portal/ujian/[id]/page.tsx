@@ -5,7 +5,7 @@ import { notFound, redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
 
 export const metadata = {
-  title: "Ruang Ujian & Evaluasi Terpadu | Sahabat Belajar",
+  title: "Ruang Ujian & Evaluasi Terpadu",
 };
 
 export default async function PortalExamRoomPage({

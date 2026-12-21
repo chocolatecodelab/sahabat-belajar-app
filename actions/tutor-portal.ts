@@ -299,39 +299,62 @@ export async function getTutorPortalData(targetTutorId?: string): Promise<Action
     const isAdmin = userRole.includes("admin") || userRole.includes("super");
     const isTutor = userRole.includes("tutor");
 
-    let requestedId = targetTutorId || "tut_demo_01";
+    // BR-7: Halaman portal tutor hanya untuk Tutor dan Admin
+    if (!isAdmin && !isTutor) {
+      return {
+        success: false,
+        message: "Akses ditolak: Halaman ini khusus untuk Tutor dan Admin.",
+      };
+    }
+
+    let currentTutor: any = null;
+    let dbTutors: any[] = [];
 
     // BR-7 (QA-FUNC-002): Kunci akses ke profil tutor sendiri jika bukan Admin (cegah IDOR via targetTutorId)
     if (isTutor && !isAdmin) {
-      const userEmail = (session.user.email || "").trim().toLowerCase();
+      const userId = (session.user as any)?.id;
+      if (!userId) {
+        return {
+          success: false,
+          message: "Profil tutor belum ditautkan ke akun Anda.",
+        };
+      }
+
       const { data: linkedTutor } = await supabaseAdmin
         .from("Tutor")
-        .select("id")
-        .or(`userId.eq.${session.user.id}${userEmail ? `,email.eq.${userEmail}` : ""}`)
-        .limit(1)
+        .select("*")
+        .eq("userId", userId)
         .maybeSingle();
 
-      requestedId = linkedTutor ? linkedTutor.id : "tut_demo_01";
-    }
+      if (!linkedTutor) {
+        return {
+          success: false,
+          message: "Profil tutor belum ditautkan ke akun Anda.",
+        };
+      }
 
-    // 1. Try to fetch from Supabase
-    const { data: dbTutors } = await supabaseAdmin
-      .from("Tutor")
-      .select("*")
-      .order("name", { ascending: true });
+      currentTutor = linkedTutor;
+      dbTutors = [linkedTutor];
+    } else {
+      const requestedId = targetTutorId || "tut_demo_01";
+      const { data: fetchedTutors } = await supabaseAdmin
+        .from("Tutor")
+        .select("*")
+        .order("name", { ascending: true });
 
-    let currentTutor: any = null;
-    if (dbTutors && dbTutors.length > 0) {
-      currentTutor = dbTutors.find((t: any) => t.id === requestedId) || dbTutors[0];
-    }
+      dbTutors = fetchedTutors || [];
+      if (dbTutors.length > 0) {
+        currentTutor = dbTutors.find((t: any) => t.id === requestedId) || dbTutors[0];
+      }
 
-    // Fallback to sample data for smooth demonstration
-    if (!currentTutor) {
-      const demo = DEMO_TUTORS[requestedId] || DEMO_TUTORS["tut_demo_01"];
-      return {
-        success: true,
-        data: demo,
-      };
+      // Fallback to sample data only for Admin when DB has no tutors at all
+      if (!currentTutor) {
+        const demo = DEMO_TUTORS[requestedId] || DEMO_TUTORS["tut_demo_01"];
+        return {
+          success: true,
+          data: demo,
+        };
+      }
     }
 
     // 2. Fetch Sessions from DB for this tutor
@@ -396,8 +419,13 @@ export async function getTutorPortalData(targetTutorId?: string): Promise<Action
       .sort((a: any, b: any) => new Date(b.startAt).getTime() - new Date(a.startAt).getTime())
       .map(mapSession);
 
-    const ratePerSession = currentTutor.ratePerSession || 150000;
-    const sessionsThisMonth = completedSessions.length;
+    const ratePerSession = currentTutor.ratePerSession ?? 150000;
+    const currentYear = now.getFullYear();
+    const currentMonth = now.getMonth();
+    const sessionsThisMonth = completedSessions.filter((s) => {
+      const d = new Date(s.startAt);
+      return d.getFullYear() === currentYear && d.getMonth() === currentMonth;
+    }).length;
     const totalHonorThisMonth = sessionsThisMonth * ratePerSession;
 
     const availableTutors = (dbTutors || []).map((t: any) => ({
@@ -417,26 +445,26 @@ export async function getTutorPortalData(targetTutorId?: string): Promise<Action
           ratePerSession,
           bio: currentTutor.bio,
           avatar: currentTutor.avatar,
-          totalSessionsCompleted: sessionsThisMonth,
+          totalSessionsCompleted: completedSessions.length,
           currentMonthHonor: totalHonorThisMonth,
         },
-        availableTutors: availableTutors.length > 0 ? availableTutors : DEMO_TUTORS["tut_demo_01"].availableTutors,
-        todaySessions: todaySessions.length > 0 ? todaySessions : DEMO_TUTORS["tut_demo_01"].todaySessions,
+        availableTutors,
+        todaySessions,
         upcomingSessions,
-        completedSessions: completedSessions.length > 0 ? completedSessions : DEMO_TUTORS["tut_demo_01"].completedSessions,
+        completedSessions,
         financialSummary: {
           ratePerSession,
-          sessionsThisMonth: sessionsThisMonth > 0 ? sessionsThisMonth : 14,
-          totalHonorThisMonth: totalHonorThisMonth > 0 ? totalHonorThisMonth : 2100000,
-          pendingPayout: totalHonorThisMonth > 0 ? totalHonorThisMonth : 2100000,
+          sessionsThisMonth,
+          totalHonorThisMonth,
+          pendingPayout: totalHonorThisMonth,
         },
       },
     };
   } catch (error) {
     console.error("getTutorPortalData error:", error);
     return {
-      success: true,
-      data: DEMO_TUTORS["tut_demo_01"],
+      success: false,
+      message: "Gagal memuat data portal tutor.",
     };
   }
 }
@@ -450,6 +478,50 @@ export async function submitTutorJournalQuick(input: {
   attendances: Array<{ participantId: string; attendance: AttendanceStatus }>;
 }): Promise<ActionResponse> {
   try {
+    const session = await auth();
+    if (!session?.user) {
+      return { success: false, message: "Silakan login terlebih dahulu." };
+    }
+
+    const userRole = ((session.user as any)?.role || "").toLowerCase();
+    const isAdmin = userRole.includes("admin") || userRole.includes("super");
+    const isStaff = userRole.includes("staf") || userRole.includes("staff") || userRole.includes("operasional");
+    const isTutor = userRole.includes("tutor") || userRole.includes("mentor") || userRole.includes("pengajar");
+
+    if (!isAdmin && !isStaff && !isTutor) {
+      return { success: false, message: "Akses ditolak." };
+    }
+
+    // Ownership check (IDOR prevention) for Tutor callers
+    if (isTutor && !isAdmin && !isStaff) {
+      const userId = (session.user as any)?.id;
+      const [{ data: existingSession }, { data: myTutor }] = await Promise.all([
+        supabaseAdmin
+          .from("Session")
+          .select("id, tutorId")
+          .eq("id", input.sessionId)
+          .maybeSingle(),
+        userId
+          ? supabaseAdmin
+              .from("Tutor")
+              .select("id")
+              .eq("userId", userId)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+      ]);
+
+      if (!existingSession) {
+        return { success: false, message: "Sesi tidak ditemukan." };
+      }
+
+      if (!myTutor || existingSession.tutorId !== myTutor.id) {
+        return {
+          success: false,
+          message: "Akses ditolak: Anda hanya dapat mengisi jurnal untuk sesi mengajar milik Anda sendiri.",
+        };
+      }
+    }
+
     // 1. Save Journal & Attendances
     const journalRes = await saveSessionJournal(input.sessionId, {
       topic: input.topic,
@@ -464,6 +536,9 @@ export async function submitTutorJournalQuick(input: {
 
     // 2. Mark session as TERLAKSANA and deduct quota (BR-1)
     const statusRes = await updateSessionStatus(input.sessionId, SessionStatus.TERLAKSANA);
+    if (!statusRes.success) {
+      return statusRes;
+    }
 
     revalidatePath("/tutor");
     revalidatePath("/portal");
@@ -533,16 +608,16 @@ export async function updateTutorMeetingLink(
 
     if (existingSession && !isAdmin) {
       const userId = (session.user as any)?.id;
-      const userName = (session.user as any)?.name || "";
 
-      const { data: myTutor } = await supabaseAdmin
-        .from("Tutor")
-        .select("id")
-        .or(`userId.eq.${userId},name.ilike.%${userName}%`)
-        .limit(1)
-        .maybeSingle();
+      const { data: myTutor } = userId
+        ? await supabaseAdmin
+            .from("Tutor")
+            .select("id")
+            .eq("userId", userId)
+            .maybeSingle()
+        : { data: null };
 
-      if (myTutor && existingSession.tutorId !== myTutor.id) {
+      if (!myTutor || existingSession.tutorId !== myTutor.id) {
         return {
           success: false,
           message: "Akses ditolak: Anda hanya dapat mengubah tautan ruang belajar pada jadwal sesi mengajar milik Anda sendiri.",
@@ -561,7 +636,11 @@ export async function updateTutorMeetingLink(
         .eq("id", sessionId);
 
       if (error) {
-        console.warn("Notice: Session DB update via Supabase:", error.message);
+        console.error("updateTutorMeetingLink DB error:", error);
+        return {
+          success: false,
+          message: "Gagal memperbarui tautan ruang belajar di database.",
+        };
       }
     }
 

@@ -18,6 +18,19 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const userRole = ((session.user as any)?.role || "").toLowerCase();
+  const isStaffOrTutor =
+    userRole.includes("admin") ||
+    userRole.includes("staf") ||
+    userRole.includes("tutor") ||
+    userRole.includes("mentor");
+  if (!isStaffOrTutor) {
+    return NextResponse.json(
+      { success: false, error: "Forbidden: Fitur asisten artikel hanya untuk staf dan tutor." },
+      { status: 403 }
+    );
+  }
+
   try {
     const body = await request.json();
     const { action, title, content, text, topic, keywords } = body;

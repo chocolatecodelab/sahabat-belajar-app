@@ -1,6 +1,7 @@
 "use server";
 
 import { supabaseAdmin } from "@/lib/supabase";
+import { requireStaffOrAdmin } from "@/lib/auth";
 
 export type TimeSeriesPoint = {
   date: string;
@@ -51,6 +52,8 @@ export type DashboardAnalyticsData = {
 export async function getDashboardAnalyticsData(
   timeRange: "7d" | "30d" | "this_month" | "all" = "7d"
 ): Promise<DashboardAnalyticsData> {
+  await requireStaffOrAdmin();
+
   try {
     const [
       articlesRes,
@@ -147,7 +150,8 @@ export async function getDashboardAnalyticsData(
     // Category Share Calculation
     const categoryCountMap = new Map<string, number>();
     articles.forEach((a: any) => {
-      const catId = a.category?.id || "uncategorized";
+      const cat = Array.isArray(a.category) ? a.category[0] : a.category;
+      const catId = cat?.id || "uncategorized";
       categoryCountMap.set(catId, (categoryCountMap.get(catId) || 0) + 1);
     });
 

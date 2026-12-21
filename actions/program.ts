@@ -40,6 +40,10 @@ export type PackageItem = {
  */
 export async function getPrograms(includeInactive: boolean = false): Promise<ProgramItem[]> {
   try {
+    if (includeInactive) {
+      await requireStaffOrAdmin();
+    }
+
     let query = supabaseAdmin
       .from("Program")
       .select("*, packages:Package(*)")
@@ -220,6 +224,10 @@ export async function updateProgram(
   try {
     await requireStaffOrAdmin();
 
+    if (data.name !== undefined && !data.name.trim()) {
+      return { success: false, message: "Nama program tidak boleh kosong." };
+    }
+
     const updatePayload: Record<string, any> = {
       updatedAt: new Date().toISOString(),
     };
@@ -277,10 +285,14 @@ export async function deleteProgram(id: string): Promise<ActionResponse> {
 
     if ((pkgCount && pkgCount > 0) || (sessionCount && sessionCount > 0)) {
       // Soft Deactivate: lindungi integritas relasi
-      await supabaseAdmin
+      const { error: softErr } = await supabaseAdmin
         .from("Program")
         .update({ isActive: false, updatedAt: new Date().toISOString() })
         .eq("id", id);
+
+      if (softErr) {
+        return { success: false, message: softErr.message || "Gagal menonaktifkan program." };
+      }
 
       await logActivity({
         actorName: "Admin/Staf Akademik",
@@ -349,6 +361,35 @@ export async function createPackage(data: {
       return { success: false, message: "Nama paket bimbingan wajib diisi." };
     }
 
+    const pkgType = data.type ?? PackageType.QUOTA;
+    if (!Object.values(PackageType).includes(pkgType)) {
+      return { success: false, message: "Tipe paket tidak valid." };
+    }
+
+    const price = data.price ?? 0;
+    if (typeof price !== "number" || !Number.isFinite(price) || price < 0) {
+      return { success: false, message: "Harga paket harus berupa angka valid dan minimal 0." };
+    }
+
+    const quotaSessions = data.quotaSessions ?? 10;
+    if (typeof quotaSessions !== "number" || !Number.isFinite(quotaSessions) || quotaSessions <= 0) {
+      return { success: false, message: "Kuota sesi harus berupa angka valid lebih besar dari 0." };
+    }
+
+    const sessionMinutes = data.sessionMinutes ?? 90;
+    if (typeof sessionMinutes !== "number" || !Number.isFinite(sessionMinutes) || sessionMinutes <= 0) {
+      return { success: false, message: "Durasi sesi harus berupa angka valid lebih besar dari 0." };
+    }
+
+    if (
+      data.durationMonths !== undefined &&
+      (typeof data.durationMonths !== "number" ||
+        !Number.isFinite(data.durationMonths) ||
+        data.durationMonths <= 0)
+    ) {
+      return { success: false, message: "Durasi bulan harus berupa angka valid lebih besar dari 0." };
+    }
+
     const packageId = "pkg_" + Date.now() + "_" + Math.random().toString(36).substring(2, 7);
     const { data: pkg, error } = await supabaseAdmin
       .from("Package")
@@ -356,11 +397,11 @@ export async function createPackage(data: {
         id: packageId,
         programId: data.programId || null,
         name: data.name.trim(),
-        type: data.type || "QUOTA",
-        durationMonths: data.durationMonths || null,
-        quotaSessions: data.quotaSessions || 10,
-        sessionMinutes: data.sessionMinutes || 90, // BR-5 default 90 menit per sesi
-        price: data.price || 0,
+        type: pkgType,
+        durationMonths: data.durationMonths ?? null,
+        quotaSessions,
+        sessionMinutes, // BR-5 default 90 menit per sesi
+        price,
         isActive: data.isActive ?? true,
         updatedAt: new Date().toISOString(),
       })
@@ -409,6 +450,45 @@ export async function updatePackage(
   try {
     await requireStaffOrAdmin();
 
+    if (data.name !== undefined && !data.name.trim()) {
+      return { success: false, message: "Nama paket bimbingan tidak boleh kosong." };
+    }
+    if (data.type !== undefined && !Object.values(PackageType).includes(data.type)) {
+      return { success: false, message: "Tipe paket tidak valid." };
+    }
+    if (
+      data.price !== undefined &&
+      (typeof data.price !== "number" || !Number.isFinite(data.price) || data.price < 0)
+    ) {
+      return { success: false, message: "Harga paket harus berupa angka valid dan minimal 0." };
+    }
+    if (
+      data.quotaSessions !== undefined &&
+      data.quotaSessions !== null &&
+      (typeof data.quotaSessions !== "number" ||
+        !Number.isFinite(data.quotaSessions) ||
+        data.quotaSessions <= 0)
+    ) {
+      return { success: false, message: "Kuota sesi harus berupa angka valid lebih besar dari 0." };
+    }
+    if (
+      data.sessionMinutes !== undefined &&
+      (typeof data.sessionMinutes !== "number" ||
+        !Number.isFinite(data.sessionMinutes) ||
+        data.sessionMinutes <= 0)
+    ) {
+      return { success: false, message: "Durasi sesi harus berupa angka valid lebih besar dari 0." };
+    }
+    if (
+      data.durationMonths !== undefined &&
+      data.durationMonths !== null &&
+      (typeof data.durationMonths !== "number" ||
+        !Number.isFinite(data.durationMonths) ||
+        data.durationMonths <= 0)
+    ) {
+      return { success: false, message: "Durasi bulan harus berupa angka valid lebih besar dari 0." };
+    }
+
     const updatePayload: Record<string, any> = {
       updatedAt: new Date().toISOString(),
     };
@@ -416,10 +496,10 @@ export async function updatePackage(
     if (data.programId !== undefined) updatePayload.programId = data.programId || null;
     if (data.name !== undefined) updatePayload.name = data.name.trim();
     if (data.type !== undefined) updatePayload.type = data.type;
-    if (data.durationMonths !== undefined) updatePayload.durationMonths = data.durationMonths ? Number(data.durationMonths) : null;
-    if (data.quotaSessions !== undefined) updatePayload.quotaSessions = data.quotaSessions ? Number(data.quotaSessions) : 10;
-    if (data.sessionMinutes !== undefined) updatePayload.sessionMinutes = data.sessionMinutes ? Number(data.sessionMinutes) : 90;
-    if (data.price !== undefined) updatePayload.price = Math.max(0, Number(data.price));
+    if (data.durationMonths !== undefined) updatePayload.durationMonths = data.durationMonths;
+    if (data.quotaSessions !== undefined) updatePayload.quotaSessions = data.quotaSessions;
+    if (data.sessionMinutes !== undefined) updatePayload.sessionMinutes = data.sessionMinutes;
+    if (data.price !== undefined) updatePayload.price = data.price;
     if (data.isActive !== undefined) updatePayload.isActive = Boolean(data.isActive);
 
     const { error } = await supabaseAdmin
@@ -498,10 +578,14 @@ export async function deletePackage(id: string): Promise<ActionResponse> {
 
     if (studentPackageCount && studentPackageCount > 0) {
       // Soft Deactivate: lindungi data historis transaksi dan sisa kuota siswa
-      await supabaseAdmin
+      const { error: softErr } = await supabaseAdmin
         .from("Package")
         .update({ isActive: false, updatedAt: new Date().toISOString() })
         .eq("id", id);
+
+      if (softErr) {
+        return { success: false, message: softErr.message || "Gagal menonaktifkan paket belajar." };
+      }
 
       await logActivity({
         actorName: "Admin/Staf Akademik",

@@ -8,7 +8,7 @@ import ScheduleManagerClient from "@/components/admin/ScheduleManagerClient";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Jadwal & Ketersediaan Tutor | Sahabat Belajar",
+  title: "Jadwal & Ketersediaan Tutor",
   description: "Manajemen jadwal bimbingan belajar, asisten rekomendasi cerdas tutor, dan matriks ketersediaan mingguan.",
 };
 

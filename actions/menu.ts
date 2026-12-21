@@ -2,8 +2,17 @@
 
 import { revalidatePath } from "next/cache";
 import { supabaseAdmin } from "@/lib/supabase";
-import { requirePermission } from "@/lib/auth";
+import { requireAuth, requirePermission } from "@/lib/auth";
 import type { ActionResponse } from "@/types";
+
+function isSafeUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  if (trimmed.startsWith("#")) return true;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return true;
+  return false;
+}
 
 export type AdminMenuItem = {
   id: string;
@@ -86,6 +95,8 @@ function groupMenus(menus: AdminMenuItem[]): AdminMenuItem[] {
 }
 
 export async function getAdminMenus(): Promise<AdminMenuItem[]> {
+  await requireAuth();
+
   try {
     const { data: menus, error } = await supabaseAdmin
       .from("AdminMenu")
@@ -107,12 +118,16 @@ export async function createAdminMenu(data: FormData | any): Promise<ActionRespo
   try {
     await requirePermission("menu.update");
 
-    const label = data instanceof FormData ? String(data.get("label") || "") : data.label;
-    const url = data instanceof FormData ? String(data.get("url") || "") : data.url;
+    const label = data instanceof FormData ? String(data.get("label") || "") : String(data.label || "");
+    const url = data instanceof FormData ? String(data.get("url") || "") : String(data.url || "");
     const icon = data instanceof FormData ? (data.get("icon") ? String(data.get("icon")) : null) : data.icon;
     const parentId = data instanceof FormData ? (data.get("parentId") ? String(data.get("parentId")) : null) : data.parentId;
     const sortOrder = data instanceof FormData ? Number(data.get("sortOrder") || 0) : (data.sortOrder || 0);
     const permission = data instanceof FormData ? (data.get("permission") ? String(data.get("permission")) : null) : data.permission;
+
+    if (!url.trim() || !isSafeUrl(url)) {
+      return { success: false, message: "URL menu tidak valid." };
+    }
 
     const id = `menu_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
     const { data: menu, error } = await supabaseAdmin
@@ -149,16 +164,27 @@ export async function updateAdminMenu(
   try {
     await requirePermission("menu.update");
 
-    const updateData: any = { updatedAt: new Date().toISOString() };
+    const updateData: Record<string, any> = { updatedAt: new Date().toISOString() };
     if (data instanceof FormData) {
-      if (data.has("label")) updateData.label = String(data.get("label"));
-      if (data.has("url")) updateData.url = String(data.get("url"));
+      if (data.has("label")) updateData.label = String(data.get("label")).trim();
+      if (data.has("url")) updateData.url = String(data.get("url")).trim();
       if (data.has("icon")) updateData.icon = data.get("icon") ? String(data.get("icon")) : null;
       if (data.has("parentId")) updateData.parentId = data.get("parentId") ? String(data.get("parentId")) : null;
       if (data.has("sortOrder")) updateData.sortOrder = Number(data.get("sortOrder"));
       if (data.has("permission")) updateData.permission = data.get("permission") ? String(data.get("permission")) : null;
-    } else {
-      Object.assign(updateData, data);
+      if (data.has("isActive")) updateData.isActive = data.get("isActive") === "true" || data.get("isActive") === "on";
+    } else if (data && typeof data === "object") {
+      if (data.label !== undefined) updateData.label = String(data.label).trim();
+      if (data.url !== undefined) updateData.url = String(data.url).trim();
+      if (data.icon !== undefined) updateData.icon = data.icon ? String(data.icon) : null;
+      if (data.parentId !== undefined) updateData.parentId = data.parentId ? String(data.parentId) : null;
+      if (data.sortOrder !== undefined) updateData.sortOrder = Number(data.sortOrder);
+      if (data.permission !== undefined) updateData.permission = data.permission ? String(data.permission) : null;
+      if (data.isActive !== undefined) updateData.isActive = Boolean(data.isActive);
+    }
+
+    if (updateData.url !== undefined && !isSafeUrl(updateData.url)) {
+      return { success: false, message: "URL menu tidak valid." };
     }
 
     const { data: menu, error } = await supabaseAdmin
@@ -183,7 +209,8 @@ export async function deleteAdminMenu(id: string): Promise<ActionResponse> {
     await requirePermission("menu.update");
 
     // Clean up child sub-menus first if any
-    await supabaseAdmin.from("AdminMenu").delete().eq("parentId", id);
+    const { error: childError } = await supabaseAdmin.from("AdminMenu").delete().eq("parentId", id);
+    if (childError) throw childError;
 
     const { error } = await supabaseAdmin.from("AdminMenu").delete().eq("id", id);
     if (error) throw error;
@@ -220,7 +247,7 @@ export async function resetDefaultAdminMenus(): Promise<ActionResponse> {
     await requirePermission("menu.update");
 
     for (const m of INITIAL_MENUS) {
-      await supabaseAdmin.from("AdminMenu").upsert({
+      const { error } = await supabaseAdmin.from("AdminMenu").upsert({
         id: m.id,
         label: m.label,
         icon: m.icon,
@@ -231,6 +258,7 @@ export async function resetDefaultAdminMenus(): Promise<ActionResponse> {
         permission: m.permission,
         updatedAt: new Date().toISOString(),
       });
+      if (error) throw error;
     }
 
     revalidatePath("/dashboard");

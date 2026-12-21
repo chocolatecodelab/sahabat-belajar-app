@@ -53,13 +53,12 @@ export async function createCategory(
 
   const slug = slugify(name, { lower: true, strict: true });
 
-  const { data: existing } = await supabaseAdmin
-    .from("Category")
-    .select("id")
-    .or(`name.eq."${name}",slug.eq."${slug}"`)
-    .maybeSingle();
+  const [{ data: existingByName }, { data: existingBySlug }] = await Promise.all([
+    supabaseAdmin.from("Category").select("id").eq("name", name).maybeSingle(),
+    supabaseAdmin.from("Category").select("id").eq("slug", slug).maybeSingle(),
+  ]);
 
-  if (existing) {
+  if (existingByName || existingBySlug) {
     return { success: false, message: "Kategori sudah ada" };
   }
 
@@ -91,6 +90,15 @@ export async function updateCategory(
   }
 
   const slug = slugify(name, { lower: true, strict: true });
+
+  const [{ data: existingByName }, { data: existingBySlug }] = await Promise.all([
+    supabaseAdmin.from("Category").select("id").eq("name", name).neq("id", id).maybeSingle(),
+    supabaseAdmin.from("Category").select("id").eq("slug", slug).neq("id", id).maybeSingle(),
+  ]);
+
+  if (existingByName || existingBySlug) {
+    return { success: false, message: "Nama atau slug kategori sudah digunakan" };
+  }
 
   const { error } = await supabaseAdmin
     .from("Category")

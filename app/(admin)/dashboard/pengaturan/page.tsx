@@ -6,7 +6,7 @@ import PengaturanClient from "@/components/admin/PengaturanClient";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Pengaturan Umum | Sahabat Belajar",
+  title: "Pengaturan Umum",
   description: "Pengaturan identitas dan profil instansi Sahabat Belajar",
 };
 

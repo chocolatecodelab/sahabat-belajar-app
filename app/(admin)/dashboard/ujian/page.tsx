@@ -2,7 +2,7 @@ import { getExams } from "@/actions/ujian";
 import ExamManagerClient from "@/components/admin/ExamManagerClient";
 
 export const metadata = {
-  title: "Bank Soal & Ruang Ujian Online | Sahabat Belajar",
+  title: "Bank Soal & Ruang Ujian Online",
 };
 
 export default async function UjianDashboardPage() {

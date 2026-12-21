@@ -3,7 +3,7 @@ import ExamDetailClient from "@/components/admin/ExamDetailClient";
 import { notFound } from "next/navigation";
 
 export const metadata = {
-  title: "Kelola Soal & Kisi-Kisi Ujian | Sahabat Belajar",
+  title: "Kelola Soal & Kisi-Kisi Ujian",
 };
 
 export default async function ExamDetailPage({

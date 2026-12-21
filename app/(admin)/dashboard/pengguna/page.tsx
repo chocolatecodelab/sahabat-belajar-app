@@ -6,7 +6,7 @@ import { getUsers, getRoles } from "@/actions/pengguna";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Akun Pengguna & Staf | Sahabat Belajar",
+  title: "Akun Pengguna & Staf",
   description: "Manajemen akun pengguna dan staf bimbingan belajar Sahabat Belajar",
 };
 

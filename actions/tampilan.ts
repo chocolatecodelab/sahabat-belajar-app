@@ -6,6 +6,19 @@ import { requirePermission } from "@/lib/auth";
 import type { ActionResponse } from "@/types";
 import { logActivity } from "@/lib/audit";
 
+function isSafeUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  if (trimmed.startsWith("#")) return true;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return true;
+  return false;
+}
+
+function hasDangerousEmbedCode(embedCode: string): boolean {
+  return /<\s*script\b|javascript\s*:|\bon[a-z]+\s*=/i.test(embedCode);
+}
+
 // ============================
 // HERO SLIDES
 // ============================
@@ -31,6 +44,14 @@ export async function createHeroSlide(
 
   if (!title || !backgroundImage) {
     return { success: false, message: "Judul dan gambar wajib diisi" };
+  }
+
+  if (!isSafeUrl(backgroundImage)) {
+    return { success: false, message: "URL gambar latar belakang tidak valid" };
+  }
+
+  if (ctaLink && !isSafeUrl(ctaLink)) {
+    return { success: false, message: "URL tombol CTA tidak valid" };
   }
 
   const id = `hero_${Date.now()}`;
@@ -62,6 +83,14 @@ export async function updateHeroSlide(
   const ctaText = (formData.get("ctaText") as string) || null;
   const ctaLink = (formData.get("ctaLink") as string) || null;
   const isActive = formData.get("isActive") === "true";
+
+  if (backgroundImage && !isSafeUrl(backgroundImage)) {
+    return { success: false, message: "URL gambar latar belakang tidak valid" };
+  }
+
+  if (ctaLink && !isSafeUrl(ctaLink)) {
+    return { success: false, message: "URL tombol CTA tidak valid" };
+  }
 
   const { error } = await supabaseAdmin
     .from("HeroSlide")
@@ -116,6 +145,10 @@ export async function createService(
     return { success: false, message: "Judul, deskripsi, dan icon wajib diisi" };
   }
 
+  if (link && !isSafeUrl(link)) {
+    return { success: false, message: "URL tautan layanan tidak valid" };
+  }
+
   const id = `srv_${Date.now()}`;
   const { error } = await supabaseAdmin.from("Service").insert({
     id,
@@ -143,6 +176,10 @@ export async function updateService(
   const icon = formData.get("icon") as string;
   const link = (formData.get("link") as string) || null;
   const isActive = formData.get("isActive") === "true";
+
+  if (link && !isSafeUrl(link)) {
+    return { success: false, message: "URL tautan layanan tidak valid" };
+  }
 
   const { error } = await supabaseAdmin
     .from("Service")
@@ -199,6 +236,17 @@ export async function createSocialMedia(
     };
   }
 
+  if (!isSafeUrl(url)) {
+    return { success: false, message: "URL sosial media tidak valid" };
+  }
+
+  if (embedCode && hasDangerousEmbedCode(embedCode)) {
+    return {
+      success: false,
+      message: "Kode embed mengandung konten tidak aman (script atau event handler tidak diizinkan)",
+    };
+  }
+
   const id = `soc_${Date.now()}`;
   const { error } = await supabaseAdmin.from("SocialMedia").insert({
     id,
@@ -226,6 +274,17 @@ export async function updateSocialMedia(
   const url = formData.get("url") as string;
   const embedCode = (formData.get("embedCode") as string) || null;
   const isActive = formData.get("isActive") === "true";
+
+  if (!url || !isSafeUrl(url)) {
+    return { success: false, message: "URL sosial media tidak valid" };
+  }
+
+  if (embedCode && hasDangerousEmbedCode(embedCode)) {
+    return {
+      success: false,
+      message: "Kode embed mengandung konten tidak aman (script atau event handler tidak diizinkan)",
+    };
+  }
 
   const { error } = await supabaseAdmin
     .from("SocialMedia")
@@ -299,7 +358,8 @@ export async function updateSiteSettings(
   };
 
   if (formData.has("newsPerPage")) {
-    updateData.newsPerPage = parseInt((formData.get("newsPerPage") as string) || "6") || 6;
+    const parsedNewsPerPage = parseInt((formData.get("newsPerPage") as string) || "6", 10);
+    updateData.newsPerPage = Math.min(50, Math.max(1, Number.isNaN(parsedNewsPerPage) ? 6 : parsedNewsPerPage));
   }
   if (formData.has("heroEnabled")) {
     updateData.heroEnabled = formData.get("heroEnabled") === "true" || formData.get("heroEnabled") === "on";
@@ -675,7 +735,8 @@ export async function createTestimonial(formData: FormData): Promise<ActionRespo
   const content = formData.get("content") as string;
   const achievement = (formData.get("achievement") as string) || null;
   const avatar = (formData.get("avatar") as string) || null;
-  const rating = parseInt((formData.get("rating") as string) || "5") || 5;
+  const parsedRating = parseInt((formData.get("rating") as string) || "5", 10);
+  const rating = Math.min(5, Math.max(1, Number.isNaN(parsedRating) ? 5 : parsedRating));
   const sortOrder = parseInt((formData.get("sortOrder") as string) || "0") || 0;
   const isActive = formData.get("isActive") !== "false";
 
@@ -713,7 +774,8 @@ export async function updateTestimonial(id: string, formData: FormData): Promise
   const content = formData.get("content") as string;
   const achievement = (formData.get("achievement") as string) || null;
   const avatar = (formData.get("avatar") as string) || null;
-  const rating = parseInt((formData.get("rating") as string) || "5") || 5;
+  const parsedRating = parseInt((formData.get("rating") as string) || "5", 10);
+  const rating = Math.min(5, Math.max(1, Number.isNaN(parsedRating) ? 5 : parsedRating));
   const sortOrder = parseInt((formData.get("sortOrder") as string) || "0") || 0;
   const isActive = formData.get("isActive") !== "false";
 
@@ -825,16 +887,7 @@ export async function getFaqs() {
       .select("*")
       .order("sortOrder", { ascending: true });
 
-    // Cek apakah data kosong atau masih memuat data template lama (riset/manuskrip)
-    const isLegacy =
-      data &&
-      data.some(
-        (f: any) =>
-          (f.question && f.question.toLowerCase().includes("riset")) ||
-          (f.answer && f.answer.toLowerCase().includes("manuskrip"))
-      );
-
-    if (error || !data || data.length === 0 || isLegacy) {
+    if (error || !data || data.length === 0) {
       try {
         await supabaseAdmin.from("Faq").upsert(INITIAL_FAQS);
       } catch {}
@@ -847,7 +900,7 @@ export async function getFaqs() {
 }
 
 export async function createFaq(formData: FormData): Promise<ActionResponse> {
-  await requirePermission("appearance.create");
+  const session = await requirePermission("appearance.create");
 
   const question = formData.get("question") as string;
   const answer = formData.get("answer") as string;
@@ -872,8 +925,8 @@ export async function createFaq(formData: FormData): Promise<ActionResponse> {
   if (error) return { success: false, message: error.message };
 
   await logActivity({
-    actorName: "Admin Akademik",
-    actorRole: "Admin",
+    actorName: session?.user?.name || "Admin",
+    actorRole: (session?.user as any)?.role || "Admin",
     action: "CREATE",
     entity: "FAQ",
     targetId: id,
@@ -887,7 +940,7 @@ export async function createFaq(formData: FormData): Promise<ActionResponse> {
 }
 
 export async function updateFaq(id: string, formData: FormData): Promise<ActionResponse> {
-  await requirePermission("appearance.update");
+  const session = await requirePermission("appearance.update");
 
   const question = formData.get("question") as string;
   const answer = formData.get("answer") as string;
@@ -914,8 +967,8 @@ export async function updateFaq(id: string, formData: FormData): Promise<ActionR
   if (error) return { success: false, message: error.message };
 
   await logActivity({
-    actorName: "Admin Akademik",
-    actorRole: "Admin",
+    actorName: session?.user?.name || "Admin",
+    actorRole: (session?.user as any)?.role || "Admin",
     action: "UPDATE",
     entity: "FAQ",
     targetId: id,
@@ -929,7 +982,7 @@ export async function updateFaq(id: string, formData: FormData): Promise<ActionR
 }
 
 export async function toggleFaqStatus(id: string, isActive: boolean): Promise<ActionResponse> {
-  await requirePermission("appearance.update");
+  const session = await requirePermission("appearance.update");
 
   const { error } = await supabaseAdmin
     .from("Faq")
@@ -942,8 +995,8 @@ export async function toggleFaqStatus(id: string, isActive: boolean): Promise<Ac
   if (error) return { success: false, message: error.message };
 
   await logActivity({
-    actorName: "Admin Akademik",
-    actorRole: "Admin",
+    actorName: session?.user?.name || "Admin",
+    actorRole: (session?.user as any)?.role || "Admin",
     action: "STATUS_CHANGE",
     entity: "FAQ",
     targetId: id,
@@ -960,14 +1013,14 @@ export async function toggleFaqStatus(id: string, isActive: boolean): Promise<Ac
 }
 
 export async function deleteFaq(id: string): Promise<ActionResponse> {
-  await requirePermission("appearance.delete");
+  const session = await requirePermission("appearance.delete");
 
   const { error } = await supabaseAdmin.from("Faq").delete().eq("id", id);
   if (error) return { success: false, message: error.message };
 
   await logActivity({
-    actorName: "Admin Akademik",
-    actorRole: "Admin",
+    actorName: session?.user?.name || "Admin",
+    actorRole: (session?.user as any)?.role || "Admin",
     action: "DELETE",
     entity: "FAQ",
     targetId: id,

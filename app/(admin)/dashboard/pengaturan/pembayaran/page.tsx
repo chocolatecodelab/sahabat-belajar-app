@@ -4,7 +4,7 @@ import PaymentSettingsClient from "@/components/admin/PaymentSettingsClient";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "Pengaturan Metode Pembayaran | Sahabat Belajar Admin",
+  title: "Pengaturan Metode Pembayaran",
   description: "Pengaturan barcode QRIS resmi dan nomor rekening bank untuk checkout paket bimbingan",
 };
 

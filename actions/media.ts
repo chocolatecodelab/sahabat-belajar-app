@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { supabaseAdmin } from "@/lib/supabase";
-import { auth, requirePermission } from "@/lib/auth";
+import { requirePermission } from "@/lib/auth";
 import type { ActionResponse } from "@/types";
 import { writeFile, unlink, readdir, stat, mkdir } from "fs/promises";
 import path from "path";
@@ -30,10 +30,46 @@ export type MediaItem = {
   updatedAt: string;
 };
 
+const ALLOWED_UPLOAD_FOLDERS = new Set([
+  "general",
+  "articles",
+  "courses",
+  "avatars",
+  "payments",
+  "modules",
+  "submissions",
+  "exams",
+  "reviews",
+  "covers",
+  "pages",
+]);
+
+const MIME_TO_EXTENSIONS: Record<string, string[]> = {
+  "image/jpeg": [".jpg", ".jpeg"],
+  "image/png": [".png"],
+  "image/gif": [".gif"],
+  "image/webp": [".webp"],
+  "application/pdf": [".pdf"],
+  "application/msword": [".doc"],
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+};
+
+function getBaseUploadsDir(): string {
+  return path.resolve(process.cwd(), "public", "uploads");
+}
+
+function isInsideUploadsDir(targetPath: string): boolean {
+  const baseDir = getBaseUploadsDir();
+  const resolved = path.resolve(targetPath);
+  return resolved.startsWith(baseDir + path.sep);
+}
+
 /**
  * Scan public/uploads directory and index any existing files into MediaFile table
  */
 export async function syncExistingUploads(): Promise<void> {
+  await requirePermission("media.create");
+
   try {
     const baseUploadsDir = path.join(process.cwd(), "public", "uploads");
     await mkdir(baseUploadsDir, { recursive: true });
@@ -102,12 +138,19 @@ export async function getMediaFiles(params?: {
   page?: number;
   limit?: number;
 }): Promise<{ data: MediaItem[]; total: number; folders: string[] }> {
+  await requirePermission("media.read");
+
   try {
-    // Run sync on load if needed
-    await syncExistingUploads();
+    // Run sync on load if caller also has media.create permission
+    try {
+      await syncExistingUploads();
+    } catch {
+      // Ignore if caller only has media.read
+    }
 
     const folder = params?.folder && params.folder !== "all" ? params.folder : undefined;
-    const search = params?.search?.trim();
+    const rawSearch = params?.search?.trim();
+    const search = rawSearch ? rawSearch.replace(/[,()"\\%*]/g, "").trim() : "";
     const page = params?.page || 1;
     const limit = params?.limit || 24;
     const offset = (page - 1) * limit;
@@ -160,44 +203,56 @@ export async function getMediaFiles(params?: {
  * Upload a media file directly through Server Action
  */
 export async function uploadMediaFile(formData: FormData): Promise<ActionResponse<MediaItem>> {
-  let session: any = null;
-  try {
-    session = await auth();
-  } catch {
-    // Non-HTTP execution fallback
-  }
+  const session = await requirePermission("media.create");
 
   try {
     const file = formData.get("file") as File;
-    const folder = (formData.get("folder") as string) || "general";
+    const rawFolder = ((formData.get("folder") as string) || "general").trim().toLowerCase();
+    const folder = ALLOWED_UPLOAD_FOLDERS.has(rawFolder) ? rawFolder : "general";
 
     if (!file) {
       return { success: false, message: "Pilih file yang ingin diunggah" };
     }
 
     if (file.size > UPLOAD_MAX_SIZE) {
-      return { success: false, message: "Ukuran file melebihi batas maksimal 5MB" };
+      const maxMb = Math.round(UPLOAD_MAX_SIZE / (1024 * 1024));
+      return { success: false, message: `Ukuran file melebihi batas maksimal ${maxMb}MB` };
     }
 
-    if (!UPLOAD_ALLOWED_TYPES.includes(file.type)) {
-      return { success: false, message: `Format file ${file.type} tidak didukung` };
+    const allowedExts = MIME_TO_EXTENSIONS[file.type];
+    if (!allowedExts || !UPLOAD_ALLOWED_TYPES.includes(file.type)) {
+      return { success: false, message: `Format file ${file.type || "tidak diketahui"} tidak didukung` };
+    }
+
+    // Strict extension validation against MIME type (blocks SVG, HTML, JS, etc.)
+    const ext = path.extname(file.name).toLowerCase();
+    if (!ext || !allowedExts.includes(ext)) {
+      return {
+        success: false,
+        message: `Ekstensi file (${ext || "kosong"}) tidak sesuai dengan tipe file (${file.type})`,
+      };
     }
 
     const bytes = await file.arrayBuffer();
     const buffer = Buffer.from(bytes);
 
     // Clean & unique filename
-    const ext = path.extname(file.name);
-    const nameWithoutExt = path.basename(file.name, ext);
-    const sanitizedName = nameWithoutExt
-      .replace(/[^a-zA-Z0-9-_]/g, "-")
-      .toLowerCase();
+    const nameWithoutExt = path.basename(file.name, path.extname(file.name));
+    const sanitizedName =
+      nameWithoutExt
+        .replace(/[^a-zA-Z0-9-_]/g, "-")
+        .toLowerCase()
+        .replace(/^-+|-+$/g, "") || "file";
     const uniqueName = `${sanitizedName}-${Date.now()}${ext}`;
 
-    const uploadDir = path.join(process.cwd(), "public", "uploads", folder);
-    await mkdir(uploadDir, { recursive: true });
+    const uploadDir = path.resolve(getBaseUploadsDir(), folder);
+    const filePath = path.resolve(uploadDir, uniqueName);
 
-    const filePath = path.join(uploadDir, uniqueName);
+    if (!isInsideUploadsDir(filePath)) {
+      return { success: false, message: "Path tujuan unggahan tidak valid" };
+    }
+
+    await mkdir(uploadDir, { recursive: true });
     await writeFile(filePath, buffer);
 
     const url = `/uploads/${folder}/${uniqueName}`;
@@ -218,8 +273,17 @@ export async function uploadMediaFile(formData: FormData): Promise<ActionRespons
       .select("*, uploadedBy:User(name)")
       .single();
 
-    if (error) {
+    if (error || !mediaRecord) {
       console.error("Database insert error for MediaFile:", error);
+      try {
+        await unlink(filePath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      return {
+        success: false,
+        message: error?.message || "Gagal menyimpan metadata file media ke database",
+      };
     }
 
     safeRevalidatePath("/dashboard/media");
@@ -228,16 +292,11 @@ export async function uploadMediaFile(formData: FormData): Promise<ActionRespons
     return {
       success: true,
       message: "File berhasil diunggah ke pustaka media",
-      data: mediaRecord || {
-        id,
-        filename: uniqueName,
-        originalName: file.name,
-        url,
-        mimeType: file.type,
-        size: file.size,
-        folder,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+      data: {
+        ...mediaRecord,
+        uploadedBy: Array.isArray(mediaRecord.uploadedBy)
+          ? mediaRecord.uploadedBy[0]
+          : mediaRecord.uploadedBy,
       },
     };
   } catch (error: any) {
@@ -250,12 +309,7 @@ export async function uploadMediaFile(formData: FormData): Promise<ActionRespons
  * Delete a media file from disk and database
  */
 export async function deleteMediaFile(id: string): Promise<ActionResponse> {
-  let session: any = null;
-  try {
-    session = await auth();
-  } catch {
-    // Non-HTTP execution fallback
-  }
+  await requirePermission("media.delete");
 
   try {
     const { data: media, error } = await supabaseAdmin
@@ -268,16 +322,33 @@ export async function deleteMediaFile(id: string): Promise<ActionResponse> {
       return { success: false, message: "File media tidak ditemukan" };
     }
 
+    // Verify resolved disk path stays inside public/uploads before deleting
+    const relativeUrl = String(media.url || "").replace(/^\/+/, "");
+    const filePath = path.resolve(process.cwd(), "public", relativeUrl);
+    if (!isInsideUploadsDir(filePath)) {
+      return { success: false, message: "Path file media tidak valid" };
+    }
+
     // Delete physical file from disk
     try {
-      const filePath = path.join(process.cwd(), "public", media.url);
       await unlink(filePath);
     } catch (fsErr) {
       console.warn("Could not delete physical file:", fsErr);
     }
 
     // Delete record from database
-    await supabaseAdmin.from("MediaFile").delete().eq("id", id);
+    const { error: deleteError } = await supabaseAdmin
+      .from("MediaFile")
+      .delete()
+      .eq("id", id);
+
+    if (deleteError) {
+      console.error("Database delete error for MediaFile:", deleteError);
+      return {
+        success: false,
+        message: deleteError.message || "Gagal menghapus data file media dari database",
+      };
+    }
 
     safeRevalidatePath("/dashboard/media");
     return { success: true, message: "File media berhasil dihapus" };

@@ -13,20 +13,13 @@ export async function calculateTutorPayout(input: {
   notes?: string;
 }): Promise<ActionResponse<{ payoutId: string; totalSessions: number; totalAmount: number }>> {
   try {
-    let session: any = null;
-    if (process.env.IS_INTERNAL_CLI_TEST !== "true") {
-      try {
-        session = await auth();
-      } catch {}
-    }
-    const userRole = ((session?.user as any)?.role || "").toLowerCase();
-    const isAdmin = userRole.includes("admin") || userRole.includes("super");
-    if (!isAdmin && process.env.IS_INTERNAL_CLI_TEST !== "true") {
-      return { success: false, message: "Akses ditolak: Hanya Administrator yang dapat menghitung honor (BR-7)." };
-    }
+    await requireAdminOnly();
 
     const start = new Date(input.periodStart);
     const end = new Date(input.periodEnd);
+    if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
+      return { success: false, message: "Periode perhitungan honor tidak valid." };
+    }
 
     const { data: tutor, error: tutorErr } = await supabaseAdmin
       .from("Tutor")
@@ -36,6 +29,23 @@ export async function calculateTutorPayout(input: {
 
     if (tutorErr || !tutor) {
       return { success: false, message: "Data tutor tidak ditemukan." };
+    }
+
+    // Cegah duplikasi / irisan periode rekap honor untuk tutor yang sama (BR-6)
+    const { data: overlappingPayouts, error: overlapErr } = await supabaseAdmin
+      .from("TutorPayout")
+      .select("id, periodStart, periodEnd, status")
+      .eq("tutorId", input.tutorId)
+      .lte("periodStart", end.toISOString())
+      .gte("periodEnd", start.toISOString())
+      .limit(1);
+
+    if (overlapErr) throw overlapErr;
+    if (overlappingPayouts && overlappingPayouts.length > 0) {
+      return {
+        success: false,
+        message: "Rekap honor untuk tutor pada periode yang beririsan sudah ada.",
+      };
     }
 
     // BR-6: Honor tutor dihitung dari sesi TERLAKSANA dalam periode
@@ -50,7 +60,7 @@ export async function calculateTutorPayout(input: {
     if (sessErr) throw sessErr;
 
     const totalSessions = (completedSessions || []).length;
-    const totalAmount = totalSessions * (tutor.ratePerSession || 100000);
+    const totalAmount = totalSessions * (tutor.ratePerSession ?? 100000);
 
     const now = new Date().toISOString();
     const payoutId = `pay_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -120,14 +130,22 @@ export async function getTutorPayouts(params?: {
 
     // Enforce BR-7: Jika peran adalah Tutor, hanya boleh mengambil data honor miliknya sendiri
     if (isTutor && !isAdmin) {
+      const userId = session?.user?.id;
+      if (!userId) {
+        return [];
+      }
+
       const { data: myTutor } = await supabaseAdmin
         .from("Tutor")
         .select("id")
-        .eq("userId", session?.user?.id)
+        .eq("userId", userId)
         .maybeSingle();
 
-      const allowedTutorId = myTutor?.id || params?.tutorId || "tut_demo_01";
-      query = query.eq("tutorId", allowedTutorId);
+      if (!myTutor?.id) {
+        return [];
+      }
+
+      query = query.eq("tutorId", myTutor.id);
     } else if (params?.tutorId) {
       query = query.eq("tutorId", params.tutorId);
     }
@@ -150,12 +168,34 @@ export async function updatePayoutStatus(
 ): Promise<ActionResponse> {
   try {
     await requireAdminOnly();
+
+    if (!Object.values(PayoutStatus).includes(status)) {
+      return { success: false, message: "Status rekap honor tidak valid." };
+    }
+
+    const { data: existing, error: fetchErr } = await supabaseAdmin
+      .from("TutorPayout")
+      .select("id, status")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      return { success: false, message: "Data rekap honor tidak ditemukan." };
+    }
+
+    if (existing.status === PayoutStatus.DIBAYAR) {
+      return {
+        success: false,
+        message: "Rekap honor yang sudah berstatus DIBAYAR tidak dapat diubah lagi (BR-6).",
+      };
+    }
+
     const now = new Date().toISOString();
     const updateData: any = {
       status,
       updatedAt: now,
     };
-    if (status === ("DIBAYAR" as any)) {
+    if (status === PayoutStatus.DIBAYAR) {
       updateData.paidAt = now;
     }
 

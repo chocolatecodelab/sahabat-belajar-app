@@ -22,14 +22,24 @@ export async function createPublicLead(
   input: PublicLeadInput
 ): Promise<ActionResponse<{ id: string }>> {
   try {
-    if (!input.name || !input.phone) {
+    const trimmedName = input.name?.trim() || "";
+    const trimmedPhone = input.phone?.trim() || "";
+    if (!trimmedName || !trimmedPhone) {
       return {
         success: false,
         message: "Nama lengkap dan nomor WhatsApp wajib diisi.",
       };
     }
 
-    let cleanPhone = input.phone.trim().replace(/[^0-9+]/g, "");
+    const phoneDigits = trimmedPhone.replace(/\D/g, "");
+    if (phoneDigits.length < 8) {
+      return {
+        success: false,
+        message: "Nomor WhatsApp tidak valid (minimal 8 digit angka).",
+      };
+    }
+
+    let cleanPhone = trimmedPhone.replace(/[^0-9+]/g, "");
     if (cleanPhone.startsWith("0")) {
       cleanPhone = "62" + cleanPhone.slice(1);
     } else if (cleanPhone.startsWith("+")) {
@@ -41,7 +51,7 @@ export async function createPublicLead(
       .from("Lead")
       .insert({
         id: leadId,
-        name: input.name.trim(),
+        name: trimmedName,
         phone: cleanPhone,
         email: input.email ? input.email.trim().toLowerCase() : null,
         programInterest: input.programInterest || null,
@@ -111,8 +121,10 @@ export async function getLeads(params?: {
     }
 
     if (params?.search) {
-      const s = params.search.trim();
-      query = query.or(`name.ilike.%${s}%,phone.ilike.%${s}%,email.ilike.%${s}%`);
+      const s = params.search.trim().replace(/[,()"\\%*]/g, "");
+      if (s) {
+        query = query.or(`name.ilike.%${s}%,phone.ilike.%${s}%,email.ilike.%${s}%`);
+      }
     }
 
     const { data: leads, count, error } = await query;
@@ -142,6 +154,12 @@ export async function updateLeadStatus(
 ): Promise<ActionResponse> {
   try {
     await requireStaffOrAdmin();
+    if (!Object.values(LeadStatus).includes(status)) {
+      return {
+        success: false,
+        message: "Status prospek tidak valid.",
+      };
+    }
     const updateData: any = {
       status,
       updatedAt: new Date().toISOString(),
@@ -180,6 +198,7 @@ export async function deleteLead(id: string): Promise<ActionResponse> {
     if (error) throw error;
 
     revalidatePath("/dashboard/lead");
+    revalidatePath("/dashboard");
     return {
       success: true,
       message: "Data prospek berhasil dihapus.",

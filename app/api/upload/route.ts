@@ -14,7 +14,12 @@ const ALLOWED_FOLDERS = [
   "payments",
   "modules",
   "submissions",
+  "exams",
+  "reviews",
 ];
+
+// Lightweight in-memory rate limit for public payment proof uploads
+const publicUploadRateLimit = new Map<string, { count: number; resetAt: number }>();
 
 // Strict image MIME types allowed for public payment proof receipts
 const PAYMENT_PROOF_ALLOWED_TYPES = [
@@ -64,8 +69,13 @@ export async function POST(request: NextRequest) {
     }
 
     // Role-based folder restriction:
-    // Only Admin, Staf, and Tutor can upload to "modules" (learning bank repository) or "articles"
-    if (folder === "modules" || folder === "articles") {
+    // Only Admin, Staf, and Tutor/Mentor can upload to modules, articles, exams, or reviews
+    if (
+      folder === "modules" ||
+      folder === "articles" ||
+      folder === "exams" ||
+      folder === "reviews"
+    ) {
       const userRole = ((session?.user as any)?.role || "").toLowerCase();
       const isStaffOrTutor =
         userRole.includes("admin") ||
@@ -76,9 +86,26 @@ export async function POST(request: NextRequest) {
 
       if (!isStaffOrTutor) {
         return NextResponse.json(
-          { error: "Forbidden: Hanya tutor dan staf pengajar yang dapat mengunggah berkas modul atau artikel." },
+          { error: "Forbidden: Hanya tutor dan staf pengajar yang dapat mengunggah berkas pada folder ini." },
           { status: 403 }
         );
+      }
+    }
+
+    if (isPaymentReceipt) {
+      const clientIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+      const now = Date.now();
+      const entry = publicUploadRateLimit.get(clientIp);
+      if (entry && now < entry.resetAt) {
+        if (entry.count >= 10) {
+          return NextResponse.json(
+            { error: "Terlalu banyak percobaan unggah. Silakan coba lagi dalam beberapa menit." },
+            { status: 429 }
+          );
+        }
+        entry.count += 1;
+      } else {
+        publicUploadRateLimit.set(clientIp, { count: 1, resetAt: now + 60_000 });
       }
     }
 
@@ -86,8 +113,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
-    if (file.size > UPLOAD_MAX_SIZE) {
-      const maxMB = Math.round(UPLOAD_MAX_SIZE / (1024 * 1024));
+    const maxAllowedSize = isPaymentReceipt ? 5 * 1024 * 1024 : UPLOAD_MAX_SIZE;
+    if (file.size > maxAllowedSize) {
+      const maxMB = Math.round(maxAllowedSize / (1024 * 1024));
       return NextResponse.json(
         { error: `Ukuran berkas melebihi batas maksimal ${maxMB}MB` },
         { status: 400 }

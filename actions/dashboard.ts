@@ -1,6 +1,7 @@
 "use server";
 
 import { supabaseAdmin } from "@/lib/supabase";
+import { requireStaffOrAdmin } from "@/lib/auth";
 import { SessionStatus } from "@prisma/client";
 
 export type MonthlyTrend = {
@@ -71,12 +72,20 @@ export type SahabatBelajarDashboardData = {
 };
 
 export async function getSahabatBelajarDashboardData(): Promise<SahabatBelajarDashboardData> {
+  const session = await requireStaffOrAdmin();
+  const role = String((session.user as any)?.role || "").toLowerCase();
+  const isAdmin = role.includes("super") || role.includes("admin");
+
   try {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
 
     const todayEnd = new Date();
     todayEnd.setHours(23, 59, 59, 999);
+
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
 
     const [
       activeStudentsRes,
@@ -126,14 +135,15 @@ export async function getSahabatBelajarDashboardData(): Promise<SahabatBelajarDa
           status,
           student:Student(id, name, parentPhone),
           package:Package(name)
-        `)
+        `, { count: "exact" })
         .eq("status", "HAMPIR_HABIS")
         .limit(5),
 
       // 4. Lead baru
       supabaseAdmin
         .from("Lead")
-        .select("id, name, phone, programInterest, source, notes, createdAt")
+        .select("id, name, phone, programInterest, source, notes, createdAt", { count: "exact" })
+        .eq("status", "BARU")
         .order("createdAt", { ascending: false })
         .limit(6),
 
@@ -157,7 +167,8 @@ export async function getSahabatBelajarDashboardData(): Promise<SahabatBelajarDa
       supabaseAdmin
         .from("Payment")
         .select("amount")
-        .eq("status", "LUNAS"),
+        .eq("status", "LUNAS")
+        .gte("paidAt", monthStart.toISOString()),
     ]);
 
     const activeStudentsCount = activeStudentsRes.count || 28;
@@ -172,7 +183,7 @@ export async function getSahabatBelajarDashboardData(): Promise<SahabatBelajarDa
       dbRevenue = paidPaymentsRes.data.reduce((acc: number, p: any) => acc + (p.amount || 0), 0);
     }
     const monthlyRevenue = dbRevenue > 0 ? dbRevenue : 28500000;
-    const monthlyTutorPayoutEstimate = Math.round(monthlyRevenue * 0.35); // Estimasi 35% honor tutor
+    const monthlyTutorPayoutEstimate = isAdmin ? Math.round(monthlyRevenue * 0.35) : 0; // BR-7: hanya Admin/Super Admin
     const monthlyHoursTaught = 78; // ~52 sesi x 1.5 jam
 
     // Monthly trends (6 bulan terakhir)
@@ -356,8 +367,8 @@ export async function getSahabatBelajarDashboardData(): Promise<SahabatBelajarDa
     return {
       activeStudentsCount,
       todaySessionsCount: todaySessions.length,
-      lowQuotaCount: lowQuotaStudents.length,
-      newLeadsCount: mappedLeads.length,
+      lowQuotaCount: lowQuotaPackagesRes.count ?? lowQuotaStudents.length,
+      newLeadsCount: newLeadsRes.count ?? mappedLeads.length,
       monthlyRevenue,
       monthlyTutorPayoutEstimate,
       monthlyHoursTaught,
@@ -378,7 +389,7 @@ export async function getSahabatBelajarDashboardData(): Promise<SahabatBelajarDa
       lowQuotaCount: 2,
       newLeadsCount: 2,
       monthlyRevenue: 28500000,
-      monthlyTutorPayoutEstimate: 9450000,
+      monthlyTutorPayoutEstimate: isAdmin ? 9450000 : 0,
       monthlyHoursTaught: 78,
       monthlyTrends: [
         { month: "Nov", revenue: 16500000, sessionsCount: 32, newStudentsCount: 8 },

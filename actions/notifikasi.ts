@@ -1,7 +1,8 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { requireAuth } from "@/lib/auth";
+import { requireAdminOnly } from "@/lib/auth";
+import { supabaseAdmin } from "@/lib/supabase";
 import type { ActionResponse } from "@/types";
 import {
   readNotificationSettings,
@@ -28,10 +29,62 @@ function safeRevalidatePath(p: string) {
   } catch {}
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isAllowedPublicHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!hostname) return false;
+
+    // Block loopback, localhost, and local domains
+    if (
+      hostname === "localhost" ||
+      hostname.endsWith(".localhost") ||
+      hostname.endsWith(".local") ||
+      hostname === "0.0.0.0" ||
+      hostname === "::1" ||
+      hostname === "::" ||
+      hostname.startsWith("::ffff:") ||
+      hostname.startsWith("fe80:") ||
+      (hostname.includes(":") && (hostname.startsWith("fc") || hostname.startsWith("fd")))
+    ) {
+      return false;
+    }
+
+    // Block private, loopback, link-local, and unspecified IPv4 ranges
+    if (
+      /^127\./.test(hostname) ||
+      /^10\./.test(hostname) ||
+      /^192\.168\./.test(hostname) ||
+      /^169\.254\./.test(hostname) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname) ||
+      /^0\./.test(hostname) ||
+      /^\d+$/.test(hostname)
+    ) {
+      return false;
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 1. Get Notification Settings
  */
 export async function getNotificationSettingsAction(): Promise<NotificationSettingsData> {
+  await requireAdminOnly();
   return await readNotificationSettings();
 }
 
@@ -39,14 +92,21 @@ export async function getNotificationSettingsAction(): Promise<NotificationSetti
  * 2. Update Notification Settings & Templates
  */
 export async function updateNotificationSettingsAction(formData: FormData): Promise<ActionResponse<NotificationSettingsData>> {
-  await requireAuth();
+  await requireAdminOnly();
 
   try {
     const whatsappProvider = (formData.get("whatsappProvider") as WhatsAppProvider) || "SIMULATED";
     const whatsappApiToken = (formData.get("whatsappApiToken") as string) || "";
-    const whatsappEndpointUrl = (formData.get("whatsappEndpointUrl") as string) || "";
+    const whatsappEndpointUrl = ((formData.get("whatsappEndpointUrl") as string) || "").trim();
     const whatsappSenderNumber = (formData.get("whatsappSenderNumber") as string) || "";
     const whatsappAdminNumber = (formData.get("whatsappAdminNumber") as string) || "";
+
+    if (whatsappEndpointUrl && !isAllowedPublicHttpsUrl(whatsappEndpointUrl)) {
+      return {
+        success: false,
+        message: "URL endpoint WhatsApp tidak valid. Hanya URL HTTPS publik yang diizinkan.",
+      };
+    }
 
     const emailProvider = (formData.get("emailProvider") as EmailProvider) || "SIMULATED";
     const emailSmtpHost = (formData.get("emailSmtpHost") as string) || "smtp.gmail.com";
@@ -141,7 +201,7 @@ export async function sendTestNotificationAction(payload: {
   target: string;
   recipientName?: string;
 }): Promise<ActionResponse<{ status: string }>> {
-  await requireAuth();
+  await requireAdminOnly();
 
   const { channel, target, recipientName = "Admin Tester" } = payload;
   if (!target || target.trim() === "") {
@@ -159,8 +219,9 @@ export async function sendTestNotificationAction(payload: {
       };
     } else {
       const subject = `[Uji Coba] Koneksi Email Transaksional Sahabat Belajar`;
+      const safeRecipientName = escapeHtml(recipientName);
       const testHtml = `<h2>Uji Coba Email Transaksional Sahabat Belajar</h2>
-<p>Halo <strong>${recipientName}</strong>,</p>
+<p>Halo <strong>${safeRecipientName}</strong>,</p>
 <p>Ini adalah pesan uji coba untuk memverifikasi bahwa konfigurasi SMTP / Email Gateway Anda telah berhasil terhubung dengan platform Sahabat Belajar.</p>
 <p>Waktu Pengujian: <strong>${new Date().toLocaleString("id-ID")}</strong></p>
 <hr />
@@ -188,7 +249,7 @@ export async function getNotificationLogsAction(params?: {
   status?: string;
   limit?: number;
 }): Promise<NotificationLogItem[]> {
-  await requireAuth();
+  await requireAdminOnly();
   return await readNotificationLogs(params);
 }
 
@@ -196,10 +257,19 @@ export async function getNotificationLogsAction(params?: {
  * 5. Clear Notification Logs
  */
 export async function clearNotificationLogsAction(): Promise<ActionResponse> {
-  await requireAuth();
+  await requireAdminOnly();
   try {
     const LOGS_FILE = path.join(process.cwd(), "data", "notification_logs.json");
+    await fs.mkdir(path.dirname(LOGS_FILE), { recursive: true });
     await fs.writeFile(LOGS_FILE, JSON.stringify([], null, 2), "utf-8");
+
+    // Also clear NotificationLog records from Supabase if table exists
+    try {
+      await supabaseAdmin.from("NotificationLog").delete().neq("id", "");
+    } catch {
+      // Ignore if NotificationLog table does not exist in Supabase
+    }
+
     safeRevalidatePath("/dashboard/pengaturan/notifikasi");
     return { success: true, message: "Riwayat log notifikasi berhasil dibersihkan" };
   } catch (err: any) {
@@ -213,7 +283,7 @@ export async function clearNotificationLogsAction(): Promise<ActionResponse> {
 export async function simulateOperationalTriggerAction(
   triggerType: "LEAD_REGISTERED" | "SESSION_SCHEDULED" | "LOW_QUOTA_ALERT" | "PAYMENT_VERIFIED"
 ): Promise<ActionResponse> {
-  await requireAuth();
+  await requireAdminOnly();
   try {
     if (triggerType === "LEAD_REGISTERED") {
       await notifyLeadRegistered({

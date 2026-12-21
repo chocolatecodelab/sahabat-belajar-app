@@ -15,6 +15,19 @@ function safeRevalidatePath(path: string) {
   }
 }
 
+function sanitizeHtmlContent(html: string): string {
+  return html
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/<script\b[^>]*>/gi, "")
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, "")
+    .replace(/<iframe\b[^>]*\/?>/gi, "")
+    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, "")
+    .replace(/<object\b[^>]*\/?>/gi, "")
+    .replace(/<embed\b[^>]*\/?>/gi, "")
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/javascript\s*:/gi, "");
+}
+
 const articleSchema = z.object({
   title: z.string().min(1, "Judul wajib diisi").max(255),
   slug: z.string().optional(),
@@ -56,7 +69,10 @@ export async function getArticles(
     `, { count: "exact" });
 
   if (search) {
-    query = query.or(`title.ilike.%${search}%,slug.ilike.%${search}%`);
+    const safeSearch = search.replace(/[,()"\\%*]/g, "").trim();
+    if (safeSearch) {
+      query = query.or(`title.ilike.%${safeSearch}%,slug.ilike.%${safeSearch}%`);
+    }
   }
   if (status && status !== "ALL") {
     query = query.eq("status", status);
@@ -94,6 +110,8 @@ export async function getArticles(
 }
 
 export async function getArticleById(id: string) {
+  await requirePermission("article.read");
+
   const { data: article } = await supabaseAdmin
     .from("Article")
     .select(`
@@ -167,19 +185,27 @@ export async function createArticle(
     return { success: false, message: "Slug sudah digunakan" };
   }
 
-  const publishedAt =
-    parsed.data.status === "PUBLISHED"
-      ? parsed.data.publishedAt
-        ? new Date(parsed.data.publishedAt).toISOString()
-        : new Date().toISOString()
-      : null;
+  let publishedAt: string | null = null;
+  if (parsed.data.status === "PUBLISHED") {
+    if (parsed.data.publishedAt) {
+      const parsedDate = new Date(parsed.data.publishedAt);
+      if (isNaN(parsedDate.getTime())) {
+        return { success: false, message: "Format tanggal publikasi tidak valid" };
+      }
+      publishedAt = parsedDate.toISOString();
+    } else {
+      publishedAt = new Date().toISOString();
+    }
+  }
+
+  const sanitizedContent = sanitizeHtmlContent(parsed.data.content);
 
   const id = `art_${Date.now()}`;
   const { error } = await supabaseAdmin.from("Article").insert({
     id,
     title: parsed.data.title,
     slug,
-    content: parsed.data.content,
+    content: sanitizedContent,
     excerpt: parsed.data.excerpt,
     featuredImage: parsed.data.featuredImage,
     status: parsed.data.status,
@@ -230,19 +256,38 @@ export async function updateArticle(
     parsed.data.slug ||
     slugify(parsed.data.title, { lower: true, strict: true });
 
-  const publishedAt =
-    parsed.data.status === "PUBLISHED"
-      ? parsed.data.publishedAt
-        ? new Date(parsed.data.publishedAt).toISOString()
-        : new Date().toISOString()
-      : null;
+  const { data: existing } = await supabaseAdmin
+    .from("Article")
+    .select("id")
+    .eq("slug", slug)
+    .neq("id", id)
+    .maybeSingle();
+
+  if (existing) {
+    return { success: false, message: "Slug sudah digunakan" };
+  }
+
+  let publishedAt: string | null = null;
+  if (parsed.data.status === "PUBLISHED") {
+    if (parsed.data.publishedAt) {
+      const parsedDate = new Date(parsed.data.publishedAt);
+      if (isNaN(parsedDate.getTime())) {
+        return { success: false, message: "Format tanggal publikasi tidak valid" };
+      }
+      publishedAt = parsedDate.toISOString();
+    } else {
+      publishedAt = new Date().toISOString();
+    }
+  }
+
+  const sanitizedContent = sanitizeHtmlContent(parsed.data.content);
 
   const { error } = await supabaseAdmin
     .from("Article")
     .update({
       title: parsed.data.title,
       slug,
-      content: parsed.data.content,
+      content: sanitizedContent,
       excerpt: parsed.data.excerpt,
       featuredImage: parsed.data.featuredImage,
       status: parsed.data.status,

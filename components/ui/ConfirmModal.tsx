@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { AlertTriangle, CheckCircle2, HelpCircle, X } from "lucide-react";
 
 export type ConfirmModalVariant = "primary" | "danger" | "success" | "warning";
@@ -63,15 +63,49 @@ export default function ConfirmModal({
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  const modalRef = useRef<HTMLDivElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = setTimeout(() => {
+      cancelBtnRef.current?.focus();
+    }, 0);
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !loading) {
         onCancel();
+        return;
+      }
+
+      if (e.key === "Tab" && modalRef.current) {
+        const focusable = Array.from(
+          modalRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
+
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      clearTimeout(focusTimer);
+      window.removeEventListener("keydown", handleKeyDown);
+      previousFocusRef.current?.focus?.();
+    };
   }, [open, loading, onCancel]);
 
   if (!open) return null;
@@ -90,6 +124,7 @@ export default function ConfirmModal({
       aria-labelledby="confirm-modal-title"
     >
       <div
+        ref={modalRef}
         className="bg-white rounded-2xl p-6 max-w-md w-full border border-[#D5DDEB] shadow-xl space-y-4 animate-in fade-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
       >
@@ -126,10 +161,11 @@ export default function ConfirmModal({
 
         <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#D5DDEB]">
           <button
+            ref={cancelBtnRef}
             type="button"
             disabled={loading}
             onClick={onCancel}
-            className="px-4 py-2.5 min-h-[40px] rounded-xl border border-[#D5DDEB] bg-white text-xs font-semibold text-[#5B6882] hover:bg-[#F4F7FB] hover:text-[#1B2A41] transition-colors disabled:opacity-40"
+            className="px-4 py-2.5 min-h-[40px] rounded-xl border border-[#D5DDEB] bg-white text-xs font-semibold text-[#5B6882] hover:bg-[#F4F7FB] hover:text-[#1B2A41] transition-colors disabled:opacity-40 focus-ring"
           >
             {cancelLabel}
           </button>

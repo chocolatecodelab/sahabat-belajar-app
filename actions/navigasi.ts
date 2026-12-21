@@ -5,6 +5,15 @@ import { supabaseAdmin } from "@/lib/supabase";
 import { requirePermission } from "@/lib/auth";
 import type { ActionResponse } from "@/types";
 
+function isSafeUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  if (trimmed.startsWith("#")) return true;
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return true;
+  return false;
+}
+
 export async function getNavigations(location?: string) {
   await requirePermission("navigation.read");
 
@@ -71,6 +80,10 @@ export async function createNavigation(
     return { success: false, message: "Label wajib diisi" };
   }
 
+  if (url && !isSafeUrl(url)) {
+    return { success: false, message: "URL navigasi tidak valid" };
+  }
+
   const id = `nav_${Date.now()}`;
   const { error } = await supabaseAdmin.from("Navigation").insert({
     id,
@@ -112,6 +125,17 @@ export async function updateNavigation(
     return { success: false, message: "Label wajib diisi" };
   }
 
+  if (url && !isSafeUrl(url)) {
+    return { success: false, message: "URL navigasi tidak valid" };
+  }
+
+  if (parentId && parentId === id) {
+    return {
+      success: false,
+      message: "Navigasi tidak dapat menjadi induk bagi dirinya sendiri",
+    };
+  }
+
   const { error } = await supabaseAdmin
     .from("Navigation")
     .update({
@@ -139,7 +163,15 @@ export async function deleteNavigation(id: string): Promise<ActionResponse> {
   await requirePermission("navigation.delete");
 
   // Delete children first
-  await supabaseAdmin.from("Navigation").delete().eq("parentId", id);
+  const { error: childError } = await supabaseAdmin
+    .from("Navigation")
+    .delete()
+    .eq("parentId", id);
+
+  if (childError) {
+    return { success: false, message: childError.message };
+  }
+
   // Delete item
   const { error } = await supabaseAdmin.from("Navigation").delete().eq("id", id);
 
@@ -156,7 +188,7 @@ export async function reorderNavigations(
 ): Promise<ActionResponse> {
   await requirePermission("navigation.update");
 
-  await Promise.all(
+  const results = await Promise.all(
     items.map((item) =>
       supabaseAdmin
         .from("Navigation")
@@ -164,6 +196,11 @@ export async function reorderNavigations(
         .eq("id", item.id)
     )
   );
+
+  const failed = results.find((res) => res.error);
+  if (failed?.error) {
+    return { success: false, message: failed.error.message };
+  }
 
   revalidatePath("/dashboard/navigasi");
   return { success: true, message: "Urutan navigasi berhasil diperbarui" };
